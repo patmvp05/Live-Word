@@ -115,6 +115,10 @@ export default function BroadcasterView({ onBack }: BroadcasterViewProps) {
 
       // 1. Setup Audio Visualizer (Web Audio API)
       const audioCtx = new (window.AudioContext || (window as any).webkitAudioContext)();
+      // Resume AudioContext — required on iOS where it starts suspended until user gesture
+      if (audioCtx.state === "suspended") {
+        await audioCtx.resume();
+      }
       audioContextRef.current = audioCtx;
       const source = audioCtx.createMediaStreamSource(stream);
       const analyser = audioCtx.createAnalyser();
@@ -151,7 +155,11 @@ export default function BroadcasterView({ onBack }: BroadcasterViewProps) {
 
           ctx.fillStyle = gradient;
           ctx.beginPath();
-          ctx.roundRect(x, height - barHeight, barWidth - 2, barHeight, 4);
+          if (ctx.roundRect) {
+            ctx.roundRect(x, height - barHeight, barWidth - 2, barHeight, 4);
+          } else {
+            ctx.rect(x, height - barHeight, barWidth - 2, barHeight);
+          }
           ctx.fill();
 
           x += barWidth;
@@ -161,18 +169,30 @@ export default function BroadcasterView({ onBack }: BroadcasterViewProps) {
       };
 
       // 2. Setup MediaRecorder for timesliced audio chunks with browser fallback support
+      // iOS Safari only supports mp4/aac — check those early on Apple devices
       let recorderOptions: { mimeType?: string } = {};
       if (typeof MediaRecorder !== "undefined") {
-        if (MediaRecorder.isTypeSupported("audio/webm;codecs=opus")) {
-          recorderOptions = { mimeType: "audio/webm;codecs=opus" };
-        } else if (MediaRecorder.isTypeSupported("audio/webm")) {
-          recorderOptions = { mimeType: "audio/webm" };
-        } else if (MediaRecorder.isTypeSupported("audio/mp4;codecs=opus")) {
-          recorderOptions = { mimeType: "audio/mp4;codecs=opus" };
-        } else if (MediaRecorder.isTypeSupported("audio/mp4")) {
-          recorderOptions = { mimeType: "audio/mp4" };
-        } else if (MediaRecorder.isTypeSupported("audio/ogg;codecs=opus")) {
-          recorderOptions = { mimeType: "audio/ogg;codecs=opus" };
+        const isApple = /iPad|iPhone|iPod|Macintosh/.test(navigator.userAgent) && 'ontouchend' in document;
+        if (isApple) {
+          if (MediaRecorder.isTypeSupported("audio/mp4")) {
+            recorderOptions = { mimeType: "audio/mp4" };
+          } else if (MediaRecorder.isTypeSupported("audio/mp4;codecs=aac")) {
+            recorderOptions = { mimeType: "audio/mp4;codecs=aac" };
+          } else if (MediaRecorder.isTypeSupported("audio/webm;codecs=opus")) {
+            recorderOptions = { mimeType: "audio/webm;codecs=opus" };
+          }
+        } else {
+          if (MediaRecorder.isTypeSupported("audio/webm;codecs=opus")) {
+            recorderOptions = { mimeType: "audio/webm;codecs=opus" };
+          } else if (MediaRecorder.isTypeSupported("audio/webm")) {
+            recorderOptions = { mimeType: "audio/webm" };
+          } else if (MediaRecorder.isTypeSupported("audio/mp4;codecs=opus")) {
+            recorderOptions = { mimeType: "audio/mp4;codecs=opus" };
+          } else if (MediaRecorder.isTypeSupported("audio/mp4")) {
+            recorderOptions = { mimeType: "audio/mp4" };
+          } else if (MediaRecorder.isTypeSupported("audio/ogg;codecs=opus")) {
+            recorderOptions = { mimeType: "audio/ogg;codecs=opus" };
+          }
         }
       }
 
@@ -181,7 +201,20 @@ export default function BroadcasterView({ onBack }: BroadcasterViewProps) {
 
       recorder.ondataavailable = (e) => {
         if (e.data && e.data.size > 0 && socketRef.current) {
-          // Emit audio binary chunk to socket room along with its exact mimeType
+          // Client-side silence gate: check if the audio analyser detects
+          // meaningful sound levels before sending chunk to the server.
+          // This prevents burning API credits on silent audio.
+          analyser.getByteFrequencyData(dataArray);
+          let sum = 0;
+          for (let i = 0; i < bufferLength; i++) {
+            sum += dataArray[i];
+          }
+          const avgLevel = sum / bufferLength;
+          if (avgLevel < 3) {
+            // Audio level too low — skip this chunk (silence)
+            return;
+          }
+
           socketRef.current.emit("audio-chunk", {
             channelId,
             chunk: e.data,

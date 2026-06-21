@@ -62,13 +62,22 @@ export default function ListenerView({ channelId, onBack }: ListenerViewProps) {
 
     const loadVoices = () => {
       const voices = window.speechSynthesis.getVoices();
-      setAvailableVoices(voices);
+      if (voices.length > 0) {
+        setAvailableVoices(voices);
+      }
     };
 
     loadVoices();
     if (window.speechSynthesis.onvoiceschanged !== undefined) {
       window.speechSynthesis.onvoiceschanged = loadVoices;
     }
+    // iOS sometimes delays voice loading — retry a few times
+    const retryTimer = setTimeout(loadVoices, 500);
+    const retryTimer2 = setTimeout(loadVoices, 1500);
+    return () => {
+      clearTimeout(retryTimer);
+      clearTimeout(retryTimer2);
+    };
   }, []);
 
   // Compute matched voices for selected language accents
@@ -106,6 +115,19 @@ export default function ListenerView({ channelId, onBack }: ListenerViewProps) {
       setSelectedVoice(null);
     }
   }, [filteredVoices, selectedLang.code]);
+
+  // iOS speech synthesis keepalive — prevents the gesture unlock from expiring
+  useEffect(() => {
+    if (!joined || !audioEnabled) return;
+    const keepalive = setInterval(() => {
+      if (!window.speechSynthesis.speaking) {
+        const ping = new SpeechSynthesisUtterance("");
+        ping.volume = 0;
+        window.speechSynthesis.speak(ping);
+      }
+    }, 10000);
+    return () => clearInterval(keepalive);
+  }, [joined, audioEnabled]);
 
   // Initialize socket room connection
   useEffect(() => {
@@ -159,15 +181,28 @@ export default function ListenerView({ channelId, onBack }: ListenerViewProps) {
   }, [messages, joined]);
 
   const handleJoin = () => {
-    setJoined(true);
-    
-    // Warm up speech synthesis on mobile/safari browsers to bypass gesture locks
+    // Warm up speech synthesis on mobile/safari browsers to bypass gesture locks.
+    // Must happen synchronously within the click handler for iOS to unlock audio.
     try {
-      const utterance = new SpeechSynthesisUtterance("");
+      window.speechSynthesis.cancel();
+      const utterance = new SpeechSynthesisUtterance(" ");
+      utterance.volume = 0;
+      utterance.rate = 2;
       window.speechSynthesis.speak(utterance);
     } catch (e) {
       console.warn("Speech Synthesis warm up error skipped:", e);
     }
+
+    // Also create and resume an AudioContext to fully unlock audio on iOS
+    try {
+      const ctx = new (window.AudioContext || (window as any).webkitAudioContext)();
+      ctx.resume().then(() => ctx.close());
+    } catch (e) {
+      // non-critical
+    }
+
+    setJoined(true);
+    setAudioEnabled(true);
   };
 
   const speakOutput = (text: string, locale: string, voiceToUse: SpeechSynthesisVoice | null) => {

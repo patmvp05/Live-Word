@@ -420,6 +420,28 @@ io.on("connection", (socket) => {
 
     if (!currentChunk || currentChunk.length === 0) return;
 
+    // Silence detection: skip chunks that are too small or contain only silence.
+    // Audio container headers are typically < 500 bytes; real speech chunks are larger.
+    // Also check if the raw PCM-ish data has meaningful amplitude variation.
+    const MIN_CHUNK_SIZE = 800;
+    if (currentChunk.length < MIN_CHUNK_SIZE) {
+      console.log(`[Room ${data.channelId}] Skipping tiny chunk (${currentChunk.length} bytes) - likely silence`);
+      return;
+    }
+
+    // Sample bytes to detect silence: if max amplitude is very low, skip the API call
+    const sampleStart = Math.min(200, Math.floor(currentChunk.length * 0.2));
+    const sampleEnd = Math.min(currentChunk.length, sampleStart + 512);
+    let maxAmplitude = 0;
+    for (let i = sampleStart; i < sampleEnd; i++) {
+      const val = Math.abs(currentChunk[i] - 128);
+      if (val > maxAmplitude) maxAmplitude = val;
+    }
+    if (maxAmplitude < 5) {
+      console.log(`[Room ${data.channelId}] Skipping silent chunk (max amplitude: ${maxAmplitude})`);
+      return;
+    }
+
     // Switch from simulated demo fallback to actual voice translation on first chunk
     if (!session.hasReceivedRealAudio) {
       session.hasReceivedRealAudio = true;
@@ -465,9 +487,9 @@ io.on("connection", (socket) => {
             session.transmissionStartTime = now;
           }
           const totalMinutes = Math.ceil(session.usageSeconds / 60);
-          io.to(data.channelId).emit("usage-update", { 
-            channelId: data.channelId, 
-            totalMinutes 
+          io.to(data.channelId).emit("usage-update", {
+            channelId: data.channelId,
+            totalMinutes
           });
           console.log(`[Usage] Channel ${data.channelId}: ${session.usageSeconds}s used`);
         }
