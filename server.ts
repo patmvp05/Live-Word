@@ -296,6 +296,7 @@ io.on("connection", (socket) => {
 
   // Broadcaster starts channel
   socket.on("create-channel", (channelId: string) => {
+    if (typeof channelId !== "string" || channelId.length === 0 || channelId.length > 128) return;
     socket.join(channelId);
     console.log(`[Channel] Broadcaster joined room & created channel: ${channelId}`);
     
@@ -318,6 +319,7 @@ io.on("connection", (socket) => {
 
   // Broadcaster starts audio stream transmission
   socket.on("start-transmission", (channelId: string) => {
+    if (typeof channelId !== "string" || channelId.length === 0 || channelId.length > 128) return;
     console.log(`[Channel] Transmission STARTED in: ${channelId}`);
     
     const session = channelSessions.get(channelId) || {
@@ -371,6 +373,7 @@ io.on("connection", (socket) => {
 
   // Broadcaster pauses audio stream transmission
   socket.on("stop-transmission", (channelId: string) => {
+    if (typeof channelId !== "string" || channelId.length === 0 || channelId.length > 128) return;
     console.log(`[Channel] Transmission STOPPED in: ${channelId}`);
     const session = channelSessions.get(channelId);
     if (session) {
@@ -392,6 +395,7 @@ io.on("connection", (socket) => {
 
   // Listener joins a channel room
   socket.on("join-channel", (channelId: string) => {
+    if (typeof channelId !== "string" || channelId.length === 0 || channelId.length > 128) return;
     socket.join(channelId);
     console.log(`[Channel] Listener joined channel: ${channelId}`);
     
@@ -403,42 +407,42 @@ io.on("connection", (socket) => {
 
   // Raw audio chunks received (to transcribe and translate via Whisper/Gemini)
   socket.on("audio-chunk", async (data: { channelId: string; chunk: any; mimeType?: string }) => {
+    // Validate payload shape — reject malformed/garbage input defensively
+    if (!data || typeof data !== "object" || typeof data.channelId !== "string") return;
+
     const session = channelSessions.get(data.channelId);
     if (!session) return;
 
-    // Convert raw chunk to safe Node Buffer
+    // Convert raw chunk to safe Node Buffer (guarded — Buffer.from throws on
+    // numbers, booleans, and other non-buffer-like values)
     let currentChunk: Buffer;
-    if (Buffer.isBuffer(data.chunk)) {
-      currentChunk = data.chunk;
-    } else if (data.chunk instanceof ArrayBuffer) {
-      currentChunk = Buffer.from(data.chunk);
-    } else if (data.chunk && data.chunk.buffer) {
-      currentChunk = Buffer.from(data.chunk.buffer);
-    } else {
-      currentChunk = Buffer.from(data.chunk);
+    try {
+      if (Buffer.isBuffer(data.chunk)) {
+        currentChunk = data.chunk;
+      } else if (data.chunk instanceof ArrayBuffer) {
+        currentChunk = Buffer.from(data.chunk);
+      } else if (data.chunk && ArrayBuffer.isView(data.chunk)) {
+        currentChunk = Buffer.from(data.chunk.buffer, data.chunk.byteOffset, data.chunk.byteLength);
+      } else if (typeof data.chunk === "string" || Array.isArray(data.chunk)) {
+        currentChunk = Buffer.from(data.chunk as any);
+      } else {
+        // Unsupported chunk type — ignore
+        return;
+      }
+    } catch {
+      return;
     }
 
     if (!currentChunk || currentChunk.length === 0) return;
 
-    // Silence detection: skip chunks that are too small or contain only silence.
-    // Audio container headers are typically < 500 bytes; real speech chunks are larger.
-    // Also check if the raw PCM-ish data has meaningful amplitude variation.
-    const MIN_CHUNK_SIZE = 800;
+    // Cheap size-floor guard: an encoded chunk that's just a container header
+    // with no real audio frames stays tiny. Real silence detection happens
+    // client-side on the raw PCM signal (before compression) — see BroadcasterView.
+    // We don't try to gauge "amplitude" from compressed bytes here because Opus/AAC
+    // data looks like noise regardless of loudness, so that would drop valid audio.
+    const MIN_CHUNK_SIZE = 256;
     if (currentChunk.length < MIN_CHUNK_SIZE) {
-      console.log(`[Room ${data.channelId}] Skipping tiny chunk (${currentChunk.length} bytes) - likely silence`);
-      return;
-    }
-
-    // Sample bytes to detect silence: if max amplitude is very low, skip the API call
-    const sampleStart = Math.min(200, Math.floor(currentChunk.length * 0.2));
-    const sampleEnd = Math.min(currentChunk.length, sampleStart + 512);
-    let maxAmplitude = 0;
-    for (let i = sampleStart; i < sampleEnd; i++) {
-      const val = Math.abs(currentChunk[i] - 128);
-      if (val > maxAmplitude) maxAmplitude = val;
-    }
-    if (maxAmplitude < 5) {
-      console.log(`[Room ${data.channelId}] Skipping silent chunk (max amplitude: ${maxAmplitude})`);
+      console.log(`[Room ${data.channelId}] Skipping tiny chunk (${currentChunk.length} bytes) - no audio frames`);
       return;
     }
 
