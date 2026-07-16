@@ -88,15 +88,26 @@ function randomChunk() {
   }
 }
 
+function randomToken() {
+  const choice = randInt(4);
+  switch (choice) {
+    case 0: return undefined;             // no token — must be rejected
+    case 1: return null;
+    case 2: return 12345;                 // wrong type
+    case 3: return "not-a-real-token";    // well-formed but wrong value
+  }
+}
+
 function randomAudioPayload() {
-  const choice = randInt(6);
+  const choice = randInt(7);
   switch (choice) {
     case 0: return GARBAGE_PRIMITIVES[randInt(GARBAGE_PRIMITIVES.length)];
-    case 1: return { channelId: randomChannelId(), chunk: randomChunk() };
-    case 2: return { channelId: randomChannelId(), chunk: randomChunk(), mimeType: randInt(2) ? 12345 : "audio/" + Math.random() };
+    case 1: return { channelId: randomChannelId(), chunk: randomChunk(), token: randomToken() };
+    case 2: return { channelId: randomChannelId(), chunk: randomChunk(), mimeType: randInt(2) ? 12345 : "audio/" + Math.random(), token: randomToken() };
     case 3: return { chunk: randomChunk() };            // missing channelId
-    case 4: return { channelId: randomChannelId() };    // missing chunk
+    case 4: return { channelId: randomChannelId() };    // missing chunk and token
     case 5: return null;
+    case 6: return { channelId: randomChannelId(), chunk: randomChunk() }; // missing token entirely
   }
 }
 
@@ -111,7 +122,9 @@ function startServer() {
     delete env.GEMINI_API_KEY;
     delete env.OPENAI_API_KEY;
 
-    const proc = spawn("npx", ["tsx", "server.ts"], {
+    // Spawn tsx directly (not via npx) so SIGKILL reliably reaches the
+    // actual server process instead of leaving an orphaned child behind.
+    const proc = spawn("node_modules/.bin/tsx", ["server.ts"], {
       cwd: ROOT,
       env,
       stdio: ["ignore", "pipe", "pipe"],
@@ -148,6 +161,34 @@ function waitConnect(socket) {
   });
 }
 
+// The fuzz barrage below deliberately sends token-less/malformed events —
+// after the auth hardening, the server must silently drop those rather than
+// crash. This checks the OTHER half: that a legitimate, correctly-token'd
+// broadcaster flow still actually works.
+async function testLegitimateFlow(url) {
+  const channelId = "LEGIT" + Math.floor(Math.random() * 1e6);
+  const socket = io(url, { transports: ["websocket"], reconnection: false });
+  await waitConnect(socket);
+
+  const token = await new Promise((resolve, reject) => {
+    const t = setTimeout(() => reject(new Error("channel-created timeout")), 5000);
+    socket.on("channel-created", (data) => { clearTimeout(t); resolve(data.token); });
+    socket.emit("create-channel", { channelId, token: null });
+  });
+  if (!token || typeof token !== "string") throw new Error("no token issued");
+
+  const isLive = await new Promise((resolve, reject) => {
+    const t = setTimeout(() => reject(new Error("broadcast-live-status timeout")), 5000);
+    socket.on("broadcast-live-status", (status) => { clearTimeout(t); resolve(status.isLive); });
+    socket.emit("start-transmission", { channelId, token });
+  });
+  if (!isLive) throw new Error("start-transmission did not report live");
+
+  socket.emit("stop-transmission", { channelId, token });
+  await new Promise((r) => setTimeout(r, 300));
+  socket.close();
+}
+
 // ---- Main fuzz loop ---------------------------------------------------------
 
 async function main() {
@@ -156,6 +197,16 @@ async function main() {
   console.log("✅ Server is up. Beginning fuzz barrage...");
 
   const url = `http://localhost:${PORT}`;
+
+  try {
+    await testLegitimateFlow(url);
+    console.log("✅ Legitimate token flow works (create-channel → start-transmission → stop-transmission).");
+  } catch (err) {
+    console.error("❌ FAIL — legitimate broadcaster flow broke:", err.message);
+    server.kill("SIGKILL");
+    process.exit(1);
+  }
+
   const fuzzer = io(url, { transports: ["websocket"], reconnection: true });
   await waitConnect(fuzzer);
 
@@ -165,8 +216,15 @@ async function main() {
     let payload;
     if (event === "audio-chunk") {
       payload = randomAudioPayload();
+    } else if (event === "join-channel") {
+      payload = randomChannelId(); // join-channel takes a bare channelId, no token
     } else {
-      payload = randomChannelId();
+      // create-channel/start-transmission/stop-transmission: mix bare
+      // channelId strings with { channelId, token } shapes carrying garbage
+      // tokens, to exercise both parseChannelArg branches.
+      payload = randInt(2) === 0
+        ? randomChannelId()
+        : { channelId: randomChannelId(), token: randomToken() };
     }
     try {
       fuzzer.emit(event, payload);

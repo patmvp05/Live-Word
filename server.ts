@@ -3,6 +3,7 @@ import express from "express";
 import http from "http";
 import { Server } from "socket.io";
 import path from "path";
+import { randomUUID } from "node:crypto";
 import { createServer as createViteServer } from "vite";
 import { GoogleGenAI } from "@google/genai";
 
@@ -10,7 +11,9 @@ const app = express();
 const server = http.createServer(app);
 const io = new Server(server, {
   cors: {
-    origin: "*",
+    // CORS only stops browsers, not the token/rate-limit checks below, but
+    // it's cheap to tighten in production via env.
+    origin: process.env.ALLOWED_ORIGIN || "*",
     methods: ["GET", "POST"]
   }
 });
@@ -86,6 +89,10 @@ interface SessionState {
   transmissionStartTime: number | null;
   isLive: boolean;
   broadcasterSocketId: string | null;
+  // Secret issued to whoever creates the channel; start/stop/audio-chunk
+  // must present it, so a guessed/scanned channelId alone can't be used to
+  // inject audio (driving up API cost) or reset someone else's session.
+  broadcasterToken: string | null;
   emptyTranscriptionStreak: number;
   lastActivityAt: number;
   // In-flight serialization: each chunk is now a self-contained recording
@@ -105,11 +112,29 @@ function createSessionState(): SessionState {
     transmissionStartTime: null,
     isLive: false,
     broadcasterSocketId: null,
+    broadcasterToken: null,
     emptyTranscriptionStreak: 0,
     lastActivityAt: Date.now(),
     processing: false,
     pendingChunks: []
   };
+}
+
+// create-channel/start-transmission/stop-transmission accept either a bare
+// channelId string or { channelId, token } — token is required to act on an
+// existing session. Centralized here so malformed input is rejected
+// uniformly instead of crashing a handler.
+function parseChannelArg(arg: any): { channelId: string; token: string | null } | null {
+  if (typeof arg === "string") {
+    if (arg.length === 0 || arg.length > 128) return null;
+    return { channelId: arg, token: null };
+  }
+  if (arg && typeof arg === "object" && typeof arg.channelId === "string") {
+    if (arg.channelId.length === 0 || arg.channelId.length > 128) return null;
+    const token = typeof arg.token === "string" ? arg.token : null;
+    return { channelId: arg.channelId, token };
+  }
+  return null;
 }
 
 const channelSessions = new Map<string, SessionState>();
@@ -496,28 +521,41 @@ io.on("connection", (socket) => {
   console.log(`[Socket] Client connected: ${socket.id}`);
 
   // Broadcaster starts channel
-  socket.on("create-channel", (channelId: string) => {
-    if (typeof channelId !== "string" || channelId.length === 0 || channelId.length > 128) return;
+  socket.on("create-channel", (arg: any) => {
+    const parsed = parseChannelArg(arg);
+    if (!parsed) return;
+    const { channelId, token } = parsed;
     socket.join(channelId);
     console.log(`[Channel] Broadcaster joined room & created channel: ${channelId}`);
 
-    // Clean up existing session if any
     const existing = channelSessions.get(channelId);
-    if (existing?.phraseInterval) {
-      clearInterval(existing.phraseInterval);
+    if (existing) {
+      // Reclaim (e.g. after a socket.io reconnect) only with a matching
+      // token. Otherwise, just let this socket observe the room — do not
+      // wipe someone else's in-progress broadcast.
+      if (token && token === existing.broadcasterToken) {
+        existing.broadcasterSocketId = socket.id;
+        socket.emit("channel-created", { channelId, token: existing.broadcasterToken });
+      }
+      return;
     }
 
     const session = createSessionState();
     session.broadcasterSocketId = socket.id;
+    session.broadcasterToken = randomUUID();
     channelSessions.set(channelId, session);
+    socket.emit("channel-created", { channelId, token: session.broadcasterToken });
   });
 
   // Broadcaster starts audio stream transmission
-  socket.on("start-transmission", (channelId: string) => {
-    if (typeof channelId !== "string" || channelId.length === 0 || channelId.length > 128) return;
-    console.log(`[Channel] Transmission STARTED in: ${channelId}`);
+  socket.on("start-transmission", (arg: any) => {
+    const parsed = parseChannelArg(arg);
+    if (!parsed) return;
+    const { channelId, token } = parsed;
 
-    const session = channelSessions.get(channelId) || createSessionState();
+    const session = channelSessions.get(channelId);
+    if (!session || !token || token !== session.broadcasterToken) return;
+    console.log(`[Channel] Transmission STARTED in: ${channelId}`);
 
     if (session.phraseInterval) {
       clearInterval(session.phraseInterval);
@@ -563,13 +601,15 @@ io.on("connection", (socket) => {
   });
 
   // Broadcaster pauses audio stream transmission
-  socket.on("stop-transmission", (channelId: string) => {
-    if (typeof channelId !== "string" || channelId.length === 0 || channelId.length > 128) return;
-    console.log(`[Channel] Transmission STOPPED in: ${channelId}`);
+  socket.on("stop-transmission", (arg: any) => {
+    const parsed = parseChannelArg(arg);
+    if (!parsed) return;
+    const { channelId, token } = parsed;
+
     const session = channelSessions.get(channelId);
-    if (session) {
-      stopSession(channelId, session, "stopped");
-    }
+    if (!session || !token || token !== session.broadcasterToken) return;
+    console.log(`[Channel] Transmission STOPPED in: ${channelId}`);
+    stopSession(channelId, session, "stopped");
   });
 
   // Listener joins a channel room
@@ -584,12 +624,26 @@ io.on("connection", (socket) => {
   });
 
   // Raw audio chunks received (to transcribe and translate via Whisper/Gemini)
-  socket.on("audio-chunk", async (data: { channelId: string; chunk: any; mimeType?: string }) => {
+  socket.on("audio-chunk", async (data: { channelId: string; chunk: any; mimeType?: string; token?: string }) => {
     // Validate payload shape — reject malformed/garbage input defensively
     if (!data || typeof data !== "object" || typeof data.channelId !== "string") return;
 
     const session = channelSessions.get(data.channelId);
     if (!session) return;
+
+    // Require the broadcaster token — without this, anyone who guessed or
+    // scanned a channelId could stream audio into someone else's channel and
+    // drive up their API bill.
+    if (typeof data.token !== "string" || data.token !== session.broadcasterToken) return;
+
+    // Per-socket rate cap: bound how many chunks a single connection can push
+    // per minute, independent of the token check above (a legitimate token
+    // doesn't excuse a runaway or malicious client from flooding the API).
+    const now = Date.now();
+    const timestamps: number[] = ((socket.data as any).chunkTimestamps ||= []);
+    while (timestamps.length && now - timestamps[0] > 60_000) timestamps.shift();
+    if (timestamps.length >= 40) return; // ~2x the expected ~20/min at 3s chunks
+    timestamps.push(now);
 
     // Liveness gate: stopped/expired sessions must not reach the API. This is
     // the load-bearing guard against a forgotten open mic burning credits —
@@ -626,6 +680,11 @@ io.on("connection", (socket) => {
     }
 
     if (!currentChunk || currentChunk.length === 0) return;
+
+    // Cheap size-ceiling guard: comfortably above any real ~3s audio chunk,
+    // bounds worst-case payload size regardless of what a client claims.
+    const MAX_CHUNK_SIZE = 1_000_000;
+    if (currentChunk.length > MAX_CHUNK_SIZE) return;
 
     // Cheap size-floor guard: an encoded chunk that's just a container header
     // with no real audio frames stays tiny. Real silence detection happens

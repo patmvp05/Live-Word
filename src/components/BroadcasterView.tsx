@@ -52,12 +52,44 @@ export default function BroadcasterView({ onBack }: BroadcasterViewProps) {
   // across the current recording window, for the silence gate.
   const meterIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const peakLevelRef = useRef(0);
+  // Secret proving ownership of this channel, issued by the server on
+  // create-channel and required on start/stop/audio-chunk — without this,
+  // anyone who guessed or scanned the channelId could inject audio (driving
+  // up the API bill) or hijack the session. Persisted to sessionStorage so a
+  // socket.io reconnect (network blip) can reclaim the same session.
+  const broadcasterTokenRef = useRef<string | null>(
+    (() => {
+      try {
+        return sessionStorage.getItem(`lw-token-${channelId}`);
+      } catch {
+        return null;
+      }
+    })()
+  );
 
   // Computed Listener URL
   const listenerUrl = `${window.location.origin}?channel=${channelId}`;
 
+  // Waits briefly for the server's channel-created handshake to complete
+  // before letting a broadcast start, in case the user clicks Start faster
+  // than the round trip (rare, but start-transmission is rejected without a
+  // valid token).
+  const waitForBroadcasterToken = async (timeoutMs = 3000): Promise<string | null> => {
+    if (broadcasterTokenRef.current) return broadcasterTokenRef.current;
+    const deadline = Date.now() + timeoutMs;
+    while (!broadcasterTokenRef.current && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    return broadcasterTokenRef.current;
+  };
+
   // Turn on Mic and visualizer
   const startMicrophone = async () => {
+    const token = await waitForBroadcasterToken();
+    if (!token) {
+      alert("Still connecting to the server — please try again in a moment.");
+      return;
+    }
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       streamRef.current = stream;
@@ -179,7 +211,8 @@ export default function BroadcasterView({ onBack }: BroadcasterViewProps) {
           socketRef.current.emit("audio-chunk", {
             channelId,
             chunk: e.data,
-            mimeType: recorder.mimeType
+            mimeType: recorder.mimeType,
+            token: broadcasterTokenRef.current
           });
 
           // Visual spark for processing state
@@ -213,7 +246,7 @@ export default function BroadcasterView({ onBack }: BroadcasterViewProps) {
       }, 3000);
 
       // Notify server we started transmission
-      socketRef.current?.emit("start-transmission", channelId);
+      socketRef.current?.emit("start-transmission", { channelId, token });
 
       // Start visualization loop
       setTimeout(() => {
@@ -235,7 +268,7 @@ export default function BroadcasterView({ onBack }: BroadcasterViewProps) {
     isBroadcastingRef.current = false;
 
     // Notify server we're pausing transmission
-    socketRef.current?.emit("stop-transmission", channelId);
+    socketRef.current?.emit("stop-transmission", { channelId, token: broadcasterTokenRef.current });
 
     if (cycleIntervalRef.current) {
       clearInterval(cycleIntervalRef.current);
@@ -288,12 +321,26 @@ export default function BroadcasterView({ onBack }: BroadcasterViewProps) {
 
     socket.on("connect", () => {
       setSocketConnected(true);
-      // Let the socket join this room authoritative state
-      socket.emit("create-channel", channelId);
+      // Let the socket join this room authoritative state. Resending the
+      // stored token (if any) lets a reconnect reclaim the same session
+      // instead of the server treating this as an unrelated observer.
+      socket.emit("create-channel", { channelId, token: broadcasterTokenRef.current });
     });
 
     socket.on("disconnect", () => {
       setSocketConnected(false);
+    });
+
+    // Server issues an ownership token the first time this channel is
+    // created; store it so start/stop/audio-chunk requests are accepted.
+    socket.on("channel-created", (data: { channelId: string; token: string }) => {
+      broadcasterTokenRef.current = data.token;
+      try {
+        sessionStorage.setItem(`lw-token-${channelId}`, data.token);
+      } catch {
+        // sessionStorage unavailable (private browsing, etc.) — token still
+        // works for this page session via the ref, just won't survive reload.
+      }
     });
 
     // Listen to real-time translations received
