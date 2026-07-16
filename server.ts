@@ -15,7 +15,12 @@ const io = new Server(server, {
   }
 });
 
-const PORT = 3000;
+const PORT = parseInt(process.env.PORT || "3000", 10);
+
+// Model IDs are env-configurable because Google retires Gemini models
+// aggressively — re-verify these against current docs at deploy time.
+const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-3.1-flash-lite";
+const GEMINI_FALLBACK_MODEL = process.env.GEMINI_FALLBACK_MODEL || "gemini-3.5-flash";
 
 // Store translation source materials for realistic synthesis / fallback simulator
 const INSIGHTFUL_PHRASES = [
@@ -161,13 +166,13 @@ async function transcribeAudio(audioBuffer: Buffer, mimeType: string): Promise<s
       let response;
       try {
         response = await client.models.generateContent({
-          model: "gemini-1.5-flash",
+          model: GEMINI_MODEL,
           contents: { parts: [audioPart, textPart] }
         });
       } catch (innerErr) {
-        console.warn("[STT] gemini-1.5-flash call failed, trying gemini-3.5-flash fallback...", innerErr);
+        console.error(`[STT] ${GEMINI_MODEL} failed, falling back to ${GEMINI_FALLBACK_MODEL}...`, innerErr);
         response = await client.models.generateContent({
-          model: "gemini-3.5-flash",
+          model: GEMINI_FALLBACK_MODEL,
           contents: { parts: [audioPart, textPart] }
         });
       }
@@ -249,7 +254,7 @@ Output only valid stringified JSON. No Markdown block decoration.`;
 
   // Backup / Default: Native Gemini API
   if (geminiKey) {
-    console.log("[Translation] Translating using native Gemini 1.5 Flash...");
+    console.log(`[Translation] Translating using native Gemini (${GEMINI_MODEL})...`);
     try {
       const client = new GoogleGenAI({
         apiKey: geminiKey,
@@ -259,7 +264,7 @@ Output only valid stringified JSON. No Markdown block decoration.`;
       let response;
       try {
         response = await client.models.generateContent({
-          model: "gemini-1.5-flash",
+          model: GEMINI_MODEL,
           contents: text,
           config: {
             systemInstruction: systemInstruction,
@@ -267,9 +272,9 @@ Output only valid stringified JSON. No Markdown block decoration.`;
           }
         });
       } catch (innerErr) {
-        console.warn("[Translation] gemini-1.5-flash translation failed, trying gemini-3.5-flash fallback...", innerErr);
+        console.error(`[Translation] ${GEMINI_MODEL} failed, falling back to ${GEMINI_FALLBACK_MODEL}...`, innerErr);
         response = await client.models.generateContent({
-          model: "gemini-3.5-flash",
+          model: GEMINI_FALLBACK_MODEL,
           contents: text,
           config: {
             systemInstruction: systemInstruction,
