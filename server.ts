@@ -78,7 +78,6 @@ const INSIGHTFUL_PHRASES = [
 
 // Session Management structure
 interface SessionState {
-  header: Buffer | null;
   phraseInterval: NodeJS.Timeout | null;
   phraseIndex: number;
   hasReceivedRealAudio: boolean;
@@ -89,11 +88,15 @@ interface SessionState {
   broadcasterSocketId: string | null;
   emptyTranscriptionStreak: number;
   lastActivityAt: number;
+  // In-flight serialization: each chunk is now a self-contained recording
+  // (see BroadcasterView's recorder cycling), processed one at a time so a
+  // slow API response can't trigger concurrent/out-of-order calls.
+  processing: boolean;
+  pendingChunks: Buffer[];
 }
 
 function createSessionState(): SessionState {
   return {
-    header: null,
     phraseInterval: null,
     phraseIndex: 0,
     hasReceivedRealAudio: false,
@@ -103,7 +106,9 @@ function createSessionState(): SessionState {
     isLive: false,
     broadcasterSocketId: null,
     emptyTranscriptionStreak: 0,
-    lastActivityAt: Date.now()
+    lastActivityAt: Date.now(),
+    processing: false,
+    pendingChunks: []
   };
 }
 
@@ -142,6 +147,31 @@ setInterval(() => {
   }
 }, 60_000);
 
+// Normalizes a MediaRecorder mimeType string down to a MIME type Gemini
+// accepts for inlineData audio input. Shared by transcribeAudio and
+// transcribeAndTranslate.
+function resolveGeminiMimeType(mimeType: string | null): string {
+  let cleanMimeType = "audio/webm";
+  if (mimeType) {
+    const baseMime = mimeType.split(";")[0].toLowerCase().trim();
+    if (baseMime.includes("audio/webm")) {
+      cleanMimeType = "audio/webm";
+    } else if (baseMime.includes("audio/mp4")) {
+      cleanMimeType = "audio/mp4";
+    } else if (baseMime.includes("audio/ogg") || baseMime.includes("audio/opus")) {
+      cleanMimeType = "audio/webm";
+      if (baseMime.includes("audio/ogg")) cleanMimeType = "audio/ogg";
+    } else if (baseMime.includes("audio/mp3") || baseMime.includes("audio/mpeg")) {
+      cleanMimeType = "audio/mp3";
+    } else if (baseMime.includes("audio/wav") || baseMime.includes("audio/x-wav")) {
+      cleanMimeType = "audio/wav";
+    } else if (baseMime.includes("/")) {
+      cleanMimeType = baseMime;
+    }
+  }
+  return cleanMimeType;
+}
+
 // Real-time Audio Transcription service
 async function transcribeAudio(audioBuffer: Buffer, mimeType: string): Promise<string> {
   const openAIKey = process.env.OPENAI_API_KEY;
@@ -179,24 +209,7 @@ async function transcribeAudio(audioBuffer: Buffer, mimeType: string): Promise<s
 
   // Backup / Default: Native Gemini API
   if (geminiKey) {
-    let cleanMimeType = "audio/webm";
-    if (mimeType) {
-      const baseMime = mimeType.split(";")[0].toLowerCase().trim();
-      if (baseMime.includes("audio/webm")) {
-        cleanMimeType = "audio/webm";
-      } else if (baseMime.includes("audio/mp4")) {
-        cleanMimeType = "audio/mp4";
-      } else if (baseMime.includes("audio/ogg") || baseMime.includes("audio/opus")) {
-        cleanMimeType = "audio/webm";
-        if (baseMime.includes("audio/ogg")) cleanMimeType = "audio/ogg";
-      } else if (baseMime.includes("audio/mp3") || baseMime.includes("audio/mpeg")) {
-        cleanMimeType = "audio/mp3";
-      } else if (baseMime.includes("audio/wav") || baseMime.includes("audio/x-wav")) {
-        cleanMimeType = "audio/wav";
-      } else if (baseMime.includes("/")) {
-        cleanMimeType = baseMime;
-      }
-    }
+    const cleanMimeType = resolveGeminiMimeType(mimeType);
 
     console.log(`[STT] Processing audio using native Gemini with cleaned MIME type: ${cleanMimeType}...`);
     try {
@@ -348,6 +361,136 @@ Output only valid stringified JSON. No Markdown block decoration.`;
   return null;
 }
 
+const TRANSCRIBE_TRANSLATE_INSTRUCTION = `You are the transcription and translation engine for the LiveWord live-captioning app.
+Listen to this short audio clip and:
+1. Transcribe the spoken English verbatim.
+2. Translate that transcription into: Spanish (es-ES), Vietnamese (vi-VN), Korean (ko-KR), Chinese (zh-CN).
+
+Respond ONLY with a JSON object of this exact shape:
+{
+  "original": "clean English transcription",
+  "translations": {
+    "en-US": "original text in english",
+    "es-ES": "spanish translation",
+    "vi-VN": "vietnamese translation",
+    "ko-KR": "korean translation",
+    "zh-CN": "chinese translation"
+  }
+}
+If there is no intelligible speech in the audio, respond with exactly:
+{"original": "", "translations": {}}
+Output only valid stringified JSON. No Markdown block decoration, no prefix or suffix text.`;
+
+// Single-call path used when only Gemini is configured: transcribes AND
+// translates in one model call instead of two serial round-trips (the
+// separate transcribeAudio + translateText calls), roughly halving both
+// latency and per-chunk API cost.
+async function transcribeAndTranslate(audioBuffer: Buffer, mimeType: string | null): Promise<TranslationPayload | null> {
+  const geminiKey = process.env.GEMINI_API_KEY;
+  if (!geminiKey) {
+    console.warn("[STT+Translate] No GEMINI_API_KEY configured.");
+    return null;
+  }
+
+  const cleanMimeType = resolveGeminiMimeType(mimeType);
+  console.log(`[STT+Translate] Processing audio using native Gemini (${GEMINI_MODEL}), MIME type: ${cleanMimeType}...`);
+
+  try {
+    const client = new GoogleGenAI({
+      apiKey: geminiKey,
+      httpOptions: { headers: { "User-Agent": "aistudio-build" } }
+    });
+
+    const audioPart = {
+      inlineData: {
+        data: audioBuffer.toString("base64"),
+        mimeType: cleanMimeType
+      }
+    };
+    const textPart = { text: TRANSCRIBE_TRANSLATE_INSTRUCTION };
+
+    let response;
+    try {
+      response = await client.models.generateContent({
+        model: GEMINI_MODEL,
+        contents: { parts: [audioPart, textPart] },
+        config: { responseMimeType: "application/json" }
+      });
+    } catch (innerErr) {
+      console.error(`[STT+Translate] ${GEMINI_MODEL} failed, falling back to ${GEMINI_FALLBACK_MODEL}...`, innerErr);
+      response = await client.models.generateContent({
+        model: GEMINI_FALLBACK_MODEL,
+        contents: { parts: [audioPart, textPart] },
+        config: { responseMimeType: "application/json" }
+      });
+    }
+
+    if (!response.text) return null;
+    try {
+      return JSON.parse(response.text.trim()) as TranslationPayload;
+    } catch (parseErr) {
+      console.error("[STT+Translate] Failed to parse model JSON response:", parseErr);
+      return null;
+    }
+  } catch (err) {
+    console.error("[STT+Translate] Gemini exception:", err);
+    return null;
+  }
+}
+
+// Transcribes+translates (or transcribes then translates, on the OpenAI path)
+// a single self-contained audio chunk and emits the result to the room.
+// Called one chunk at a time per channel — see the processing/pendingChunks
+// serialization in the audio-chunk handler below.
+async function processAudioChunk(channelId: string, session: SessionState, chunk: Buffer) {
+  try {
+    let payload: TranslationPayload | null = null;
+
+    if (process.env.OPENAI_API_KEY) {
+      // OpenAI has no single-call transcribe+translate mode — keep the
+      // existing two-step flow (Whisper, then GPT/Gemini translation).
+      const transcription = await transcribeAudio(chunk, session.mimeType || "audio/webm");
+      console.log(`[Room ${channelId}] STT Text: "${transcription}"`);
+      if (transcription && transcription.trim().length > 1) {
+        payload = await translateText(transcription);
+      }
+    } else {
+      payload = await transcribeAndTranslate(chunk, session.mimeType);
+    }
+
+    if (payload && payload.original && payload.original.trim().length > 1) {
+      session.emptyTranscriptionStreak = 0;
+      io.to(channelId).emit("translation-received", {
+        original: payload.original,
+        translations: payload.translations,
+        channelId
+      });
+      console.log(`[Room ${channelId}] Dispatched live translated audio payload!`);
+
+      if (session.transmissionStartTime) {
+        const now = Date.now();
+        session.usageSeconds += (now - session.transmissionStartTime) / 1000;
+        session.transmissionStartTime = now;
+      }
+      const totalMinutes = Math.ceil(session.usageSeconds / 60);
+      io.to(channelId).emit("usage-update", { channelId, totalMinutes });
+      console.log(`[Usage] Channel ${channelId}: ${session.usageSeconds}s used`);
+    } else {
+      // Repeated silence/noise with no intelligible speech — auto-stop after
+      // a sustained streak so a forgotten mic in a quiet room doesn't keep
+      // burning transcription calls indefinitely. (The hard time cap in the
+      // audio-chunk handler is the backstop for noisy rooms, where this
+      // streak never grows.)
+      session.emptyTranscriptionStreak += 1;
+      if (session.emptyTranscriptionStreak >= MAX_EMPTY_TRANSCRIPTION_STREAK) {
+        stopSession(channelId, session, "idle");
+      }
+    }
+  } catch (err) {
+    console.error(`[Room ${channelId}] Error transcribing/translating chunk:`, err);
+  }
+}
+
 // Socket communication engine
 io.on("connection", (socket) => {
   console.log(`[Socket] Client connected: ${socket.id}`);
@@ -425,7 +568,6 @@ io.on("connection", (socket) => {
     console.log(`[Channel] Transmission STOPPED in: ${channelId}`);
     const session = channelSessions.get(channelId);
     if (session) {
-      session.header = null; // Reset header stream for new speech
       stopSession(channelId, session, "stopped");
     }
   });
@@ -505,61 +647,32 @@ io.on("connection", (socket) => {
       }
       console.log(`[Room ${data.channelId}] Swapped from demo simulator to Live Microphone stream!`);
     }
+    session.mimeType = data.mimeType || session.mimeType;
 
-    // Save initial chunk containing container formats & headers
-    let isFirstChunk = false;
-    if (!session.header) {
-      session.header = currentChunk;
-      session.mimeType = data.mimeType || null;
-      channelSessions.set(data.channelId, session);
-      console.log(`[Room ${data.channelId}] Registered container EBML headers (${currentChunk.length} bytes)`);
-      isFirstChunk = true;
+    // Serialize processing per channel: each chunk is a self-contained
+    // recording (the client cycles its MediaRecorder per window instead of
+    // timeslicing one long recording), so chunks are never concatenated —
+    // just processed one at a time. If a call is already in flight, queue
+    // this chunk instead of firing a concurrent request, which would double
+    // cost and could return out of order.
+    if (session.processing) {
+      session.pendingChunks.push(currentChunk);
+      if (session.pendingChunks.length > 3) {
+        session.pendingChunks.shift();
+        console.warn(`[Room ${data.channelId}] STT backlog — dropped oldest pending chunk`);
+      }
+      return;
     }
 
-    // Prepend container headers so chunk is standalone decodable by transcription model
-    const playableBuffer = isFirstChunk ? currentChunk : Buffer.concat([session.header, currentChunk]);
-
+    session.processing = true;
     try {
-      const transcription = await transcribeAudio(playableBuffer, session.mimeType || "audio/webm");
-      console.log(`[Room ${data.channelId}] STT Text: "${transcription}"`);
-
-      if (transcription && transcription.trim().length > 1) {
-        session.emptyTranscriptionStreak = 0;
-        const payload = await translateText(transcription);
-        if (payload) {
-          io.to(data.channelId).emit("translation-received", {
-            original: payload.original,
-            translations: payload.translations,
-            channelId: data.channelId
-          });
-          console.log(`[Room ${data.channelId}] Dispatched live translated audio payload!`);
-
-          // Usage tracking update
-          if (session.transmissionStartTime) {
-            const now = Date.now();
-            const elapsed = (now - session.transmissionStartTime) / 1000;
-            session.usageSeconds += elapsed;
-            session.transmissionStartTime = now;
-          }
-          const totalMinutes = Math.ceil(session.usageSeconds / 60);
-          io.to(data.channelId).emit("usage-update", {
-            channelId: data.channelId,
-            totalMinutes
-          });
-          console.log(`[Usage] Channel ${data.channelId}: ${session.usageSeconds}s used`);
-        }
-      } else {
-        // Repeated silence/noise with no intelligible speech — auto-stop after
-        // a sustained streak so a forgotten mic in a quiet room doesn't keep
-        // burning transcription calls indefinitely. (The hard time cap above
-        // is the backstop for noisy rooms, where this streak never grows.)
-        session.emptyTranscriptionStreak += 1;
-        if (session.emptyTranscriptionStreak >= MAX_EMPTY_TRANSCRIPTION_STREAK) {
-          stopSession(data.channelId, session, "idle");
-        }
+      let chunk: Buffer | undefined = currentChunk;
+      while (chunk) {
+        await processAudioChunk(data.channelId, session, chunk);
+        chunk = session.pendingChunks.shift();
       }
-    } catch (err) {
-      console.error(`[Room ${data.channelId}] Error transcribing/translating current chunk:`, err);
+    } finally {
+      session.processing = false;
     }
   });
 

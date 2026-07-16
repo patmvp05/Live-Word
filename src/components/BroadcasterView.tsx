@@ -45,6 +45,13 @@ export default function BroadcasterView({ onBack }: BroadcasterViewProps) {
   // Mirrors isBroadcasting for use inside closures (draw loop, socket handlers)
   // that must read the live value instead of the value captured at creation time.
   const isBroadcastingRef = useRef(false);
+  // Cycles the MediaRecorder every ~3s so each emitted blob is a complete,
+  // self-contained file (no server-side header-prepend needed).
+  const cycleIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  // Samples the analyser every ~150ms and tracks the rolling peak level
+  // across the current recording window, for the silence gate.
+  const meterIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const peakLevelRef = useRef(0);
 
   // Computed Listener URL
   const listenerUrl = `${window.location.origin}?channel=${channelId}`;
@@ -69,6 +76,23 @@ export default function BroadcasterView({ onBack }: BroadcasterViewProps) {
 
       const bufferLength = analyser.frequencyBinCount;
       const dataArray = new Uint8Array(bufferLength);
+
+      // Rolling peak silence gate: sample the raw time-domain signal every
+      // ~150ms and track the loudest deviation seen since the last chunk was
+      // emitted. A single instant sampled once per 3s chunk boundary would
+      // drop chunks that had speech at any other moment in the window (or
+      // pass a silent chunk that happened to have a noise spike right at the
+      // boundary) — sampling repeatedly across the whole window fixes that.
+      const timeDomainData = new Uint8Array(analyser.fftSize);
+      meterIntervalRef.current = setInterval(() => {
+        analyser.getByteTimeDomainData(timeDomainData);
+        let peak = 0;
+        for (let i = 0; i < timeDomainData.length; i++) {
+          const deviation = Math.abs(timeDomainData[i] - 128);
+          if (deviation > peak) peak = deviation;
+        }
+        if (peak > peakLevelRef.current) peakLevelRef.current = peak;
+      }, 150);
 
       const draw = () => {
         if (!canvasRef.current || !isBroadcastingRef.current) return;
@@ -143,17 +167,12 @@ export default function BroadcasterView({ onBack }: BroadcasterViewProps) {
 
       recorder.ondataavailable = (e) => {
         if (e.data && e.data.size > 0 && socketRef.current) {
-          // Client-side silence gate: check if the audio analyser detects
-          // meaningful sound levels before sending chunk to the server.
-          // This prevents burning API credits on silent audio.
-          analyser.getByteFrequencyData(dataArray);
-          let sum = 0;
-          for (let i = 0; i < bufferLength; i++) {
-            sum += dataArray[i];
-          }
-          const avgLevel = sum / bufferLength;
-          if (avgLevel < 3) {
-            // Audio level too low — skip this chunk (silence)
+          // Client-side silence gate: skip the chunk unless the rolling peak
+          // level tracked across this recording window crossed the threshold.
+          // This prevents burning API credits on silent/ambient audio.
+          const peak = peakLevelRef.current;
+          peakLevelRef.current = 0; // reset the accumulator for the next window
+          if (peak < 6) {
             return;
           }
 
@@ -169,12 +188,29 @@ export default function BroadcasterView({ onBack }: BroadcasterViewProps) {
         }
       };
 
-      // Fire dataavailable every 3000ms
-      recorder.start(3000);
+      // Restart the recorder after each stop so every emitted blob is a
+      // complete, self-contained file — cycling replaces the old approach of
+      // one long timesliced recording, which required prepending the first
+      // chunk's container header onto every later chunk server-side.
+      recorder.onstop = () => {
+        if (isBroadcastingRef.current && mediaRecorderRef.current === recorder) {
+          recorder.start();
+        }
+      };
+
+      recorder.start(); // no timeslice — dataavailable fires only on stop()
 
       // Update states
       isBroadcastingRef.current = true;
       setIsBroadcasting(true);
+
+      // Cycle the recorder every 3s: stop() triggers ondataavailable with the
+      // completed window, then onstop immediately restarts it.
+      cycleIntervalRef.current = setInterval(() => {
+        if (mediaRecorderRef.current?.state === "recording") {
+          mediaRecorderRef.current.stop();
+        }
+      }, 3000);
 
       // Notify server we started transmission
       socketRef.current?.emit("start-transmission", channelId);
@@ -201,6 +237,14 @@ export default function BroadcasterView({ onBack }: BroadcasterViewProps) {
     // Notify server we're pausing transmission
     socketRef.current?.emit("stop-transmission", channelId);
 
+    if (cycleIntervalRef.current) {
+      clearInterval(cycleIntervalRef.current);
+      cycleIntervalRef.current = null;
+    }
+    if (meterIntervalRef.current) {
+      clearInterval(meterIntervalRef.current);
+      meterIntervalRef.current = null;
+    }
     if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
       mediaRecorderRef.current.stop();
     }
