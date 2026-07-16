@@ -141,8 +141,9 @@ export default function ListenerView({ channelId, onBack }: ListenerViewProps) {
 
     socket.on("connect", () => {
       setSocketConnected(true);
-      // Join the channel room
-      socket.emit("join-channel", code);
+      // Join the channel room, reporting our selected language so the
+      // server only pays to translate into languages listeners actually want
+      socket.emit("join-channel", { channelId: code, lang: selectedLangRef.current.code });
     });
 
     socket.on("disconnect", () => {
@@ -182,6 +183,14 @@ export default function ListenerView({ channelId, onBack }: ListenerViewProps) {
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages, joined]);
+
+  // Switching language mid-session tells the server so it can move
+  // translation demand off the old language and onto the new one, instead
+  // of continuing to pay for every language ever selected in the session.
+  const handleSelectLanguage = (lang: LanguageOption) => {
+    setSelectedLang(lang);
+    socketRef.current?.emit("set-language", { channelId: code, lang: lang.code });
+  };
 
   const handleJoin = () => {
     // Warm up speech synthesis on mobile/safari browsers to bypass gesture locks.
@@ -386,7 +395,7 @@ export default function ListenerView({ channelId, onBack }: ListenerViewProps) {
             return (
               <button
                 key={lang.code}
-                onClick={() => setSelectedLang(lang)}
+                onClick={() => handleSelectLanguage(lang)}
                 className={`relative flex items-center gap-3 p-3 rounded-2xl border text-left cursor-pointer transition-all duration-350 ${
                   isActive
                     ? "bg-indigo-600/80 border-indigo-400 text-white shadow-lg font-bold"

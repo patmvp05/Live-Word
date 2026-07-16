@@ -100,6 +100,11 @@ interface SessionState {
   // slow API response can't trigger concurrent/out-of-order calls.
   processing: boolean;
   pendingChunks: Buffer[];
+  // How many currently-joined listeners want each language, keyed by locale
+  // code. Drives which languages actually get translated — an empty room
+  // (or one where everyone picked Spanish) shouldn't pay to translate into
+  // Korean and Chinese too.
+  languageDemand: Map<string, number>;
 }
 
 function createSessionState(): SessionState {
@@ -116,8 +121,19 @@ function createSessionState(): SessionState {
     emptyTranscriptionStreak: 0,
     lastActivityAt: Date.now(),
     processing: false,
-    pendingChunks: []
+    pendingChunks: [],
+    languageDemand: new Map()
   };
+}
+
+// en-US is always included: it's the broadcaster's own transcript feed and
+// the fallback listeners see before their language demand is known.
+function activeTargetLanguages(session: SessionState): string[] {
+  const active = new Set<string>(["en-US"]);
+  for (const [lang, count] of session.languageDemand) {
+    if (count > 0) active.add(lang);
+  }
+  return Array.from(active);
 }
 
 // create-channel/start-transmission/stop-transmission accept either a bare
@@ -286,30 +302,47 @@ interface TranslationPayload {
   };
 }
 
-async function translateText(text: string): Promise<TranslationPayload | null> {
+const LANGUAGE_NAMES: Record<string, string> = {
+  "en-US": "English",
+  "es-ES": "Spanish",
+  "vi-VN": "Vietnamese",
+  "ko-KR": "Korean",
+  "zh-CN": "Chinese"
+};
+
+function exampleTranslationsFor(targetLanguages: string[]): Record<string, string> {
+  const example: Record<string, string> = {};
+  for (const code of targetLanguages) {
+    example[code] = code === "en-US"
+      ? "original text in english"
+      : `${(LANGUAGE_NAMES[code] || code).toLowerCase()} translation`;
+  }
+  return example;
+}
+
+// Builds the translation instruction scoped to only the languages currently
+// in demand (see activeTargetLanguages) — translating languages nobody in
+// the room selected is pure wasted output-token cost.
+function buildTranslationSystemInstruction(targetLanguages: string[]): string {
+  const languageList = targetLanguages.map((c) => `${LANGUAGE_NAMES[c] || c} (${c})`).join(", ");
+  const exampleJson = JSON.stringify(
+    { original: "clean English transcription version of input text", translations: exampleTranslationsFor(targetLanguages) },
+    null,
+    2
+  );
+
+  return `You are an expert translation engine for the LiveWord app. Translate the inputted spoken text into precisely these languages: ${languageList}.
+
+Provide the output strictly in a JSON object with this exact key/structure:
+${exampleJson}
+Output only valid stringified JSON. No Markdown block decoration.`;
+}
+
+async function translateText(text: string, targetLanguages: string[]): Promise<TranslationPayload | null> {
   const openAIKey = process.env.OPENAI_API_KEY;
   const geminiKey = process.env.GEMINI_API_KEY;
 
-  const systemInstruction = `You are an expert translation engine for the LiveWord app. Translate the inputted spoken text into the requested languages precisely.
-Target languages:
-- English (en-US)
-- Spanish (es-ES)
-- Vietnamese (vi-VN)
-- Korean (ko-KR)
-- Chinese (zh-CN)
-
-Provide the output strictly in a JSON object with this exact key/structure:
-{
-  "original": "clean English transcription version of input text",
-  "translations": {
-    "en-US": "original text in english",
-    "es-ES": "spanish translation",
-    "vi-VN": "vietnamese translation",
-    "ko-KR": "korean translation",
-    "zh-CN": "chinese translation"
-  }
-}
-Output only valid stringified JSON. No Markdown block decoration.`;
+  const systemInstruction = buildTranslationSystemInstruction(targetLanguages);
 
   if (openAIKey) {
     console.log("[Translation] Translating using OpenAI GPT-3.5...");
@@ -386,31 +419,33 @@ Output only valid stringified JSON. No Markdown block decoration.`;
   return null;
 }
 
-const TRANSCRIBE_TRANSLATE_INSTRUCTION = `You are the transcription and translation engine for the LiveWord live-captioning app.
+// Builds the combined transcribe+translate instruction scoped to only the
+// languages currently in demand.
+function buildTranscribeTranslateInstruction(targetLanguages: string[]): string {
+  const languageList = targetLanguages.map((c) => `${LANGUAGE_NAMES[c] || c} (${c})`).join(", ");
+  const exampleJson = JSON.stringify(
+    { original: "clean English transcription", translations: exampleTranslationsFor(targetLanguages) },
+    null,
+    2
+  );
+
+  return `You are the transcription and translation engine for the LiveWord live-captioning app.
 Listen to this short audio clip and:
 1. Transcribe the spoken English verbatim.
-2. Translate that transcription into: Spanish (es-ES), Vietnamese (vi-VN), Korean (ko-KR), Chinese (zh-CN).
+2. Translate that transcription into precisely these languages: ${languageList}.
 
 Respond ONLY with a JSON object of this exact shape:
-{
-  "original": "clean English transcription",
-  "translations": {
-    "en-US": "original text in english",
-    "es-ES": "spanish translation",
-    "vi-VN": "vietnamese translation",
-    "ko-KR": "korean translation",
-    "zh-CN": "chinese translation"
-  }
-}
+${exampleJson}
 If there is no intelligible speech in the audio, respond with exactly:
 {"original": "", "translations": {}}
 Output only valid stringified JSON. No Markdown block decoration, no prefix or suffix text.`;
+}
 
 // Single-call path used when only Gemini is configured: transcribes AND
 // translates in one model call instead of two serial round-trips (the
 // separate transcribeAudio + translateText calls), roughly halving both
 // latency and per-chunk API cost.
-async function transcribeAndTranslate(audioBuffer: Buffer, mimeType: string | null): Promise<TranslationPayload | null> {
+async function transcribeAndTranslate(audioBuffer: Buffer, mimeType: string | null, targetLanguages: string[]): Promise<TranslationPayload | null> {
   const geminiKey = process.env.GEMINI_API_KEY;
   if (!geminiKey) {
     console.warn("[STT+Translate] No GEMINI_API_KEY configured.");
@@ -432,7 +467,7 @@ async function transcribeAndTranslate(audioBuffer: Buffer, mimeType: string | nu
         mimeType: cleanMimeType
       }
     };
-    const textPart = { text: TRANSCRIBE_TRANSLATE_INSTRUCTION };
+    const textPart = { text: buildTranscribeTranslateInstruction(targetLanguages) };
 
     let response;
     try {
@@ -469,6 +504,7 @@ async function transcribeAndTranslate(audioBuffer: Buffer, mimeType: string | nu
 // serialization in the audio-chunk handler below.
 async function processAudioChunk(channelId: string, session: SessionState, chunk: Buffer) {
   try {
+    const targetLanguages = activeTargetLanguages(session);
     let payload: TranslationPayload | null = null;
 
     if (process.env.OPENAI_API_KEY) {
@@ -477,10 +513,10 @@ async function processAudioChunk(channelId: string, session: SessionState, chunk
       const transcription = await transcribeAudio(chunk, session.mimeType || "audio/webm");
       console.log(`[Room ${channelId}] STT Text: "${transcription}"`);
       if (transcription && transcription.trim().length > 1) {
-        payload = await translateText(transcription);
+        payload = await translateText(transcription, targetLanguages);
       }
     } else {
-      payload = await transcribeAndTranslate(chunk, session.mimeType);
+      payload = await transcribeAndTranslate(chunk, session.mimeType, targetLanguages);
     }
 
     if (payload && payload.original && payload.original.trim().length > 1) {
@@ -612,15 +648,56 @@ io.on("connection", (socket) => {
     stopSession(channelId, session, "stopped");
   });
 
-  // Listener joins a channel room
-  socket.on("join-channel", (channelId: string) => {
-    if (typeof channelId !== "string" || channelId.length === 0 || channelId.length > 128) return;
-    socket.join(channelId);
-    console.log(`[Channel] Listener joined channel: ${channelId}`);
+  // Listener joins a channel room. Accepts a bare channelId (defaults to
+  // en-US) or { channelId, lang } so the server knows which languages are
+  // actually in demand and can skip translating the rest.
+  socket.on("join-channel", (arg: any) => {
+    let channelId: string;
+    let lang = "en-US";
+    if (typeof arg === "string") {
+      if (arg.length === 0 || arg.length > 128) return;
+      channelId = arg;
+    } else if (arg && typeof arg === "object" && typeof arg.channelId === "string") {
+      if (arg.channelId.length === 0 || arg.channelId.length > 128) return;
+      channelId = arg.channelId;
+      if (typeof arg.lang === "string" && arg.lang.length > 0 && arg.lang.length <= 16) {
+        lang = arg.lang;
+      }
+    } else {
+      return;
+    }
 
-    // Check if channel currently has active transmission running
+    socket.join(channelId);
+    console.log(`[Channel] Listener joined channel: ${channelId} (lang=${lang})`);
+
     const session = channelSessions.get(channelId);
+    if (session) {
+      session.languageDemand.set(lang, (session.languageDemand.get(lang) || 0) + 1);
+      const listenerLangs: Map<string, string> = ((socket.data as any).listenerLangs ||= new Map());
+      listenerLangs.set(channelId, lang);
+    }
     socket.emit("broadcast-live-status", { isLive: !!session?.isLive });
+  });
+
+  // Listener switches their selected language after joining — move their
+  // demand count from the old language to the new one.
+  socket.on("set-language", (arg: any) => {
+    if (!arg || typeof arg !== "object" || typeof arg.channelId !== "string" || typeof arg.lang !== "string") return;
+    if (arg.channelId.length === 0 || arg.channelId.length > 128 || arg.lang.length === 0 || arg.lang.length > 16) return;
+    const { channelId, lang } = arg;
+
+    const session = channelSessions.get(channelId);
+    if (!session) return;
+
+    const listenerLangs: Map<string, string> = ((socket.data as any).listenerLangs ||= new Map());
+    const previousLang = listenerLangs.get(channelId);
+    if (previousLang) {
+      const count = session.languageDemand.get(previousLang) || 0;
+      if (count <= 1) session.languageDemand.delete(previousLang);
+      else session.languageDemand.set(previousLang, count - 1);
+    }
+    session.languageDemand.set(lang, (session.languageDemand.get(lang) || 0) + 1);
+    listenerLangs.set(channelId, lang);
   });
 
   // Raw audio chunks received (to transcribe and translate via Whisper/Gemini)
@@ -740,6 +817,19 @@ io.on("connection", (socket) => {
     for (const [channelId, session] of channelSessions) {
       if (session.broadcasterSocketId === socket.id && session.isLive) {
         stopSession(channelId, session, "broadcaster-disconnected");
+      }
+    }
+
+    // Release this socket's language demand so a departed listener doesn't
+    // keep paying to translate into a language nobody is listening in.
+    const listenerLangs: Map<string, string> | undefined = (socket.data as any).listenerLangs;
+    if (listenerLangs) {
+      for (const [channelId, lang] of listenerLangs) {
+        const session = channelSessions.get(channelId);
+        if (!session) continue;
+        const count = session.languageDemand.get(lang) || 0;
+        if (count <= 1) session.languageDemand.delete(lang);
+        else session.languageDemand.set(lang, count - 1);
       }
     }
   });
