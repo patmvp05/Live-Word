@@ -25,6 +25,25 @@ const PORT = parseInt(process.env.PORT || "3000", 10);
 const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-3.1-flash-lite";
 const GEMINI_FALLBACK_MODEL = process.env.GEMINI_FALLBACK_MODEL || "gemini-3.5-flash";
 
+// Structured event log: one JSON object per line on stdout. On Cloud Run,
+// stdout lines that parse as JSON are automatically captured as structured,
+// filterable entries in Cloud Logging — no new database or paid service
+// required. Locally (npm run dev) it's just a JSON line in the terminal.
+//
+// NOTE ON CONTENT: this project logs full transcripts/translations
+// (see chunk_processed below) by product decision. That means real
+// spoken content from real sessions ends up in these logs. Anyone
+// operating this app is responsible for disclosing that to broadcasters
+// and listeners (see the in-app notice in BroadcasterView/ListenerView)
+// and for handling exported logs with the same care as any other
+// personal data — export only what you need, don't share logs containing
+// transcripts outside your own review process, and rely on Cloud
+// Logging's retention window (30 days by default) rather than keeping
+// exports around indefinitely.
+function logEvent(event: string, data: Record<string, unknown> = {}) {
+  console.log(JSON.stringify({ ts: new Date().toISOString(), event, ...data }));
+}
+
 // Store translation source materials for realistic synthesis / fallback simulator
 const INSIGHTFUL_PHRASES = [
   {
@@ -173,6 +192,7 @@ function stopSession(channelId: string, session: SessionState, reason: string) {
   session.isLive = false;
   io.to(channelId).emit("broadcast-live-status", { isLive: false, reason });
   console.log(`[Channel] Session ${channelId} stopped (${reason})`);
+  logEvent("transmission_stopped", { channelId, reason, usageSeconds: Math.round(session.usageSeconds) });
 }
 
 // Periodic sweep so stopped/abandoned sessions don't accumulate in memory
@@ -214,7 +234,7 @@ function resolveGeminiMimeType(mimeType: string | null): string {
 }
 
 // Real-time Audio Transcription service
-async function transcribeAudio(audioBuffer: Buffer, mimeType: string): Promise<string> {
+async function transcribeAudio(audioBuffer: Buffer, mimeType: string, channelId: string): Promise<string> {
   const openAIKey = process.env.OPENAI_API_KEY;
   const geminiKey = process.env.GEMINI_API_KEY;
 
@@ -242,9 +262,11 @@ async function transcribeAudio(audioBuffer: Buffer, mimeType: string): Promise<s
       } else {
         const errText = await res.text();
         console.error(`[STT] OpenAI Whisper error: ${errText}`);
+        logEvent("stt_error", { channelId, provider: "openai", error: errText });
       }
     } catch (err) {
       console.error("[STT] OpenAI Whisper exception:", err);
+      logEvent("stt_error", { channelId, provider: "openai", error: String(err) });
     }
   }
 
@@ -278,6 +300,7 @@ async function transcribeAudio(audioBuffer: Buffer, mimeType: string): Promise<s
         });
       } catch (innerErr) {
         console.error(`[STT] ${GEMINI_MODEL} failed, falling back to ${GEMINI_FALLBACK_MODEL}...`, innerErr);
+        logEvent("model_fallback", { channelId, from: GEMINI_MODEL, to: GEMINI_FALLBACK_MODEL, path: "transcribe", error: String(innerErr) });
         response = await client.models.generateContent({
           model: GEMINI_FALLBACK_MODEL,
           contents: { parts: [audioPart, textPart] }
@@ -287,6 +310,7 @@ async function transcribeAudio(audioBuffer: Buffer, mimeType: string): Promise<s
       return response.text?.trim() || "";
     } catch (err) {
       console.error("[STT] Gemini transcription exception:", err);
+      logEvent("stt_error", { channelId, provider: "gemini", error: String(err) });
     }
   }
 
@@ -338,7 +362,7 @@ ${exampleJson}
 Output only valid stringified JSON. No Markdown block decoration.`;
 }
 
-async function translateText(text: string, targetLanguages: string[]): Promise<TranslationPayload | null> {
+async function translateText(text: string, targetLanguages: string[], channelId: string): Promise<TranslationPayload | null> {
   const openAIKey = process.env.OPENAI_API_KEY;
   const geminiKey = process.env.GEMINI_API_KEY;
 
@@ -370,9 +394,11 @@ async function translateText(text: string, targetLanguages: string[]): Promise<T
       } else {
         const errText = await res.text();
         console.error(`[Translation] OpenAI GPT error: ${errText}`);
+        logEvent("translation_error", { channelId, provider: "openai", error: errText });
       }
     } catch (err) {
       console.error("[Translation] OpenAI GPT exception:", err);
+      logEvent("translation_error", { channelId, provider: "openai", error: String(err) });
     }
   }
 
@@ -397,6 +423,7 @@ async function translateText(text: string, targetLanguages: string[]): Promise<T
         });
       } catch (innerErr) {
         console.error(`[Translation] ${GEMINI_MODEL} failed, falling back to ${GEMINI_FALLBACK_MODEL}...`, innerErr);
+        logEvent("model_fallback", { channelId, from: GEMINI_MODEL, to: GEMINI_FALLBACK_MODEL, path: "translate", error: String(innerErr) });
         response = await client.models.generateContent({
           model: GEMINI_FALLBACK_MODEL,
           contents: text,
@@ -412,6 +439,7 @@ async function translateText(text: string, targetLanguages: string[]): Promise<T
       }
     } catch (err) {
       console.error("[Translation] Gemini translation exception:", err);
+      logEvent("translation_error", { channelId, provider: "gemini", error: String(err) });
     }
   }
 
@@ -445,7 +473,7 @@ Output only valid stringified JSON. No Markdown block decoration, no prefix or s
 // translates in one model call instead of two serial round-trips (the
 // separate transcribeAudio + translateText calls), roughly halving both
 // latency and per-chunk API cost.
-async function transcribeAndTranslate(audioBuffer: Buffer, mimeType: string | null, targetLanguages: string[]): Promise<TranslationPayload | null> {
+async function transcribeAndTranslate(audioBuffer: Buffer, mimeType: string | null, targetLanguages: string[], channelId: string): Promise<TranslationPayload | null> {
   const geminiKey = process.env.GEMINI_API_KEY;
   if (!geminiKey) {
     console.warn("[STT+Translate] No GEMINI_API_KEY configured.");
@@ -478,6 +506,7 @@ async function transcribeAndTranslate(audioBuffer: Buffer, mimeType: string | nu
       });
     } catch (innerErr) {
       console.error(`[STT+Translate] ${GEMINI_MODEL} failed, falling back to ${GEMINI_FALLBACK_MODEL}...`, innerErr);
+      logEvent("model_fallback", { channelId, from: GEMINI_MODEL, to: GEMINI_FALLBACK_MODEL, path: "transcribe_translate", error: String(innerErr) });
       response = await client.models.generateContent({
         model: GEMINI_FALLBACK_MODEL,
         contents: { parts: [audioPart, textPart] },
@@ -490,10 +519,12 @@ async function transcribeAndTranslate(audioBuffer: Buffer, mimeType: string | nu
       return JSON.parse(response.text.trim()) as TranslationPayload;
     } catch (parseErr) {
       console.error("[STT+Translate] Failed to parse model JSON response:", parseErr);
+      logEvent("translation_error", { channelId, provider: "gemini", error: "json_parse_failed", raw: response.text.slice(0, 500) });
       return null;
     }
   } catch (err) {
     console.error("[STT+Translate] Gemini exception:", err);
+    logEvent("stt_error", { channelId, provider: "gemini", path: "transcribe_translate", error: String(err) });
     return null;
   }
 }
@@ -503,6 +534,7 @@ async function transcribeAndTranslate(audioBuffer: Buffer, mimeType: string | nu
 // Called one chunk at a time per channel — see the processing/pendingChunks
 // serialization in the audio-chunk handler below.
 async function processAudioChunk(channelId: string, session: SessionState, chunk: Buffer) {
+  const startedAt = Date.now();
   try {
     const targetLanguages = activeTargetLanguages(session);
     let payload: TranslationPayload | null = null;
@@ -510,14 +542,16 @@ async function processAudioChunk(channelId: string, session: SessionState, chunk
     if (process.env.OPENAI_API_KEY) {
       // OpenAI has no single-call transcribe+translate mode — keep the
       // existing two-step flow (Whisper, then GPT/Gemini translation).
-      const transcription = await transcribeAudio(chunk, session.mimeType || "audio/webm");
+      const transcription = await transcribeAudio(chunk, session.mimeType || "audio/webm", channelId);
       console.log(`[Room ${channelId}] STT Text: "${transcription}"`);
       if (transcription && transcription.trim().length > 1) {
-        payload = await translateText(transcription, targetLanguages);
+        payload = await translateText(transcription, targetLanguages, channelId);
       }
     } else {
-      payload = await transcribeAndTranslate(chunk, session.mimeType, targetLanguages);
+      payload = await transcribeAndTranslate(chunk, session.mimeType, targetLanguages, channelId);
     }
+
+    const latencyMs = Date.now() - startedAt;
 
     if (payload && payload.original && payload.original.trim().length > 1) {
       session.emptyTranscriptionStreak = 0;
@@ -527,6 +561,17 @@ async function processAudioChunk(channelId: string, session: SessionState, chunk
         channelId
       });
       console.log(`[Room ${channelId}] Dispatched live translated audio payload!`);
+      // Logs full transcript + translations by product decision (see the
+      // NOTE ON CONTENT above logEvent's definition) — this is the payload
+      // that gives real debugging value, but it is real spoken content.
+      logEvent("chunk_processed", {
+        channelId,
+        latencyMs,
+        chunkBytes: chunk.length,
+        targetLanguages,
+        original: payload.original,
+        translations: payload.translations
+      });
 
       if (session.transmissionStartTime) {
         const now = Date.now();
@@ -542,6 +587,7 @@ async function processAudioChunk(channelId: string, session: SessionState, chunk
       // burning transcription calls indefinitely. (The hard time cap in the
       // audio-chunk handler is the backstop for noisy rooms, where this
       // streak never grows.)
+      logEvent("chunk_empty", { channelId, latencyMs, chunkBytes: chunk.length, streak: session.emptyTranscriptionStreak + 1 });
       session.emptyTranscriptionStreak += 1;
       if (session.emptyTranscriptionStreak >= MAX_EMPTY_TRANSCRIPTION_STREAK) {
         stopSession(channelId, session, "idle");
@@ -549,6 +595,7 @@ async function processAudioChunk(channelId: string, session: SessionState, chunk
     }
   } catch (err) {
     console.error(`[Room ${channelId}] Error transcribing/translating chunk:`, err);
+    logEvent("processing_error", { channelId, error: String(err) });
   }
 }
 
@@ -581,6 +628,7 @@ io.on("connection", (socket) => {
     session.broadcasterToken = randomUUID();
     channelSessions.set(channelId, session);
     socket.emit("channel-created", { channelId, token: session.broadcasterToken });
+    logEvent("channel_created", { channelId });
   });
 
   // Broadcaster starts audio stream transmission
@@ -592,6 +640,7 @@ io.on("connection", (socket) => {
     const session = channelSessions.get(channelId);
     if (!session || !token || token !== session.broadcasterToken) return;
     console.log(`[Channel] Transmission STARTED in: ${channelId}`);
+    logEvent("transmission_started", { channelId });
 
     if (session.phraseInterval) {
       clearInterval(session.phraseInterval);
@@ -669,6 +718,7 @@ io.on("connection", (socket) => {
 
     socket.join(channelId);
     console.log(`[Channel] Listener joined channel: ${channelId} (lang=${lang})`);
+    logEvent("listener_joined", { channelId, lang });
 
     const session = channelSessions.get(channelId);
     if (session) {
@@ -698,6 +748,7 @@ io.on("connection", (socket) => {
     }
     session.languageDemand.set(lang, (session.languageDemand.get(lang) || 0) + 1);
     listenerLangs.set(channelId, lang);
+    logEvent("language_switched", { channelId, from: previousLang || null, to: lang });
   });
 
   // Raw audio chunks received (to transcribe and translate via Whisper/Gemini)
@@ -711,7 +762,10 @@ io.on("connection", (socket) => {
     // Require the broadcaster token — without this, anyone who guessed or
     // scanned a channelId could stream audio into someone else's channel and
     // drive up their API bill.
-    if (typeof data.token !== "string" || data.token !== session.broadcasterToken) return;
+    if (typeof data.token !== "string" || data.token !== session.broadcasterToken) {
+      logEvent("auth_rejected", { channelId: data.channelId, socketId: socket.id });
+      return;
+    }
 
     // Per-socket rate cap: bound how many chunks a single connection can push
     // per minute, independent of the token check above (a legitimate token
@@ -719,7 +773,10 @@ io.on("connection", (socket) => {
     const now = Date.now();
     const timestamps: number[] = ((socket.data as any).chunkTimestamps ||= []);
     while (timestamps.length && now - timestamps[0] > 60_000) timestamps.shift();
-    if (timestamps.length >= 40) return; // ~2x the expected ~20/min at 3s chunks
+    if (timestamps.length >= 40) { // ~2x the expected ~20/min at 3s chunks
+      logEvent("rate_limited", { channelId: data.channelId, socketId: socket.id });
+      return;
+    }
     timestamps.push(now);
 
     // Liveness gate: stopped/expired sessions must not reach the API. This is
@@ -761,7 +818,10 @@ io.on("connection", (socket) => {
     // Cheap size-ceiling guard: comfortably above any real ~3s audio chunk,
     // bounds worst-case payload size regardless of what a client claims.
     const MAX_CHUNK_SIZE = 1_000_000;
-    if (currentChunk.length > MAX_CHUNK_SIZE) return;
+    if (currentChunk.length > MAX_CHUNK_SIZE) {
+      logEvent("chunk_too_large", { channelId: data.channelId, size: currentChunk.length });
+      return;
+    }
 
     // Cheap size-floor guard: an encoded chunk that's just a container header
     // with no real audio frames stays tiny. Real silence detection happens
@@ -830,6 +890,7 @@ io.on("connection", (socket) => {
         const count = session.languageDemand.get(lang) || 0;
         if (count <= 1) session.languageDemand.delete(lang);
         else session.languageDemand.set(lang, count - 1);
+        logEvent("listener_left", { channelId, lang });
       }
     }
   });
