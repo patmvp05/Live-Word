@@ -2,15 +2,15 @@ import React, { useEffect, useRef, useState } from "react";
 import { io, Socket } from "socket.io-client";
 import QRCode from "qrcode";
 import { motion, AnimatePresence } from "motion/react";
-import { 
-  Radio, 
-  Mic, 
-  MicOff, 
-  Share2, 
-  Copy, 
-  Check, 
-  Activity, 
-  Clock, 
+import {
+  Radio,
+  Mic,
+  MicOff,
+  Share2,
+  Copy,
+  Check,
+  Activity,
+  Clock,
   ArrowLeft
 } from "lucide-react";
 import { TranslationPayload } from "../types";
@@ -19,8 +19,13 @@ interface BroadcasterViewProps {
   onBack: () => void;
 }
 
+interface TranscriptLine {
+  text: string;
+  ts: number;
+}
+
 export default function BroadcasterView({ onBack }: BroadcasterViewProps) {
-  const [channelId] = useState(() => 
+  const [channelId] = useState(() =>
     Math.random().toString(36).substring(2, 7).toUpperCase()
   );
   const [socketConnected, setSocketConnected] = useState(false);
@@ -28,8 +33,8 @@ export default function BroadcasterView({ onBack }: BroadcasterViewProps) {
   const [isProcessing, setIsProcessing] = useState(false);
   const [qrCodeUrl, setQrCodeUrl] = useState<string>("");
   const [copied, setCopied] = useState(false);
-  const [transcript, setTranscript] = useState<string[]>([]);
-  
+  const [transcript, setTranscript] = useState<TranscriptLine[]>([]);
+
   const socketRef = useRef<Socket | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
@@ -37,75 +42,12 @@ export default function BroadcasterView({ onBack }: BroadcasterViewProps) {
   const animationFrameRef = useRef<number | null>(null);
   const audioContextRef = useRef<AudioContext | null>(null);
   const transcriptEndRef = useRef<HTMLDivElement | null>(null);
+  // Mirrors isBroadcasting for use inside closures (draw loop, socket handlers)
+  // that must read the live value instead of the value captured at creation time.
+  const isBroadcastingRef = useRef(false);
 
   // Computed Listener URL
   const listenerUrl = `${window.location.origin}?channel=${channelId}`;
-
-  // Join Socket.io room and build QR Code
-  useEffect(() => {
-    // Generate QR code asynchronously
-    QRCode.toDataURL(
-      listenerUrl,
-      {
-        width: 180,
-        margin: 1,
-        color: {
-          dark: "#121214",
-          light: "#ffffff",
-        },
-      },
-      (err, url) => {
-        if (!err) setQrCodeUrl(url);
-      }
-    );
-
-    // Initialize Socket Connection
-    const socket = io();
-    socketRef.current = socket;
-
-    socket.on("connect", () => {
-      setSocketConnected(true);
-      // Let the socket join this room authoritative state
-      socket.emit("create-channel", channelId);
-    });
-
-    socket.on("disconnect", () => {
-      setSocketConnected(false);
-    });
-
-    // Listen to real-time translations received
-    socket.on("translation-received", (data: TranslationPayload) => {
-      setTranscript((prev) => {
-        const next = [...prev, data.original];
-        return next.slice(-15); // keep last 15 lines structure
-      });
-    });
-
-    return () => {
-      if (socket) {
-        socket.disconnect();
-      }
-      if (animationFrameRef.current) {
-        cancelAnimationFrame(animationFrameRef.current);
-      }
-      if (audioContextRef.current) {
-        audioContextRef.current.close();
-      }
-      stopMicrophone();
-    };
-  }, [channelId]);
-
-  // Keep transcript scrolled to bottom
-  useEffect(() => {
-    transcriptEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [transcript]);
-
-  // Handle Copy share link
-  const handleCopyLink = () => {
-    navigator.clipboard.writeText(listenerUrl);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 2000);
-  };
 
   // Turn on Mic and visualizer
   const startMicrophone = async () => {
@@ -129,7 +71,7 @@ export default function BroadcasterView({ onBack }: BroadcasterViewProps) {
       const dataArray = new Uint8Array(bufferLength);
 
       const draw = () => {
-        if (!canvasRef.current || !isBroadcasting) return;
+        if (!canvasRef.current || !isBroadcastingRef.current) return;
         const canvas = canvasRef.current;
         const ctx = canvas.getContext("2d");
         if (!ctx) return;
@@ -147,7 +89,7 @@ export default function BroadcasterView({ onBack }: BroadcasterViewProps) {
 
         for (let i = 0; i < bufferLength; i++) {
           barHeight = dataArray[i] / 2;
-          
+
           // Gradient styling matching our futuristic cyan/primary aesthetic
           const gradient = ctx.createLinearGradient(0, height, 0, height - barHeight);
           gradient.addColorStop(0, "#007aff");
@@ -229,10 +171,11 @@ export default function BroadcasterView({ onBack }: BroadcasterViewProps) {
 
       // Fire dataavailable every 3000ms
       recorder.start(3000);
-      
+
       // Update states
+      isBroadcastingRef.current = true;
       setIsBroadcasting(true);
-      
+
       // Notify server we started transmission
       socketRef.current?.emit("start-transmission", channelId);
 
@@ -248,6 +191,13 @@ export default function BroadcasterView({ onBack }: BroadcasterViewProps) {
   };
 
   const stopMicrophone = () => {
+    // Idempotent: if we're not actually broadcasting, do nothing. Without this
+    // guard, a server-initiated stop (max-duration, idle, disconnect) and a
+    // user-initiated stop can each re-trigger the other via the
+    // broadcast-live-status round trip.
+    if (!isBroadcastingRef.current) return;
+    isBroadcastingRef.current = false;
+
     // Notify server we're pausing transmission
     socketRef.current?.emit("stop-transmission", channelId);
 
@@ -257,12 +207,85 @@ export default function BroadcasterView({ onBack }: BroadcasterViewProps) {
     if (streamRef.current) {
       streamRef.current.getTracks().forEach((track) => track.stop());
     }
+    if (animationFrameRef.current) {
+      cancelAnimationFrame(animationFrameRef.current);
+      animationFrameRef.current = null;
+    }
     if (audioContextRef.current) {
       audioContextRef.current.close().catch(() => {});
+      audioContextRef.current = null;
     }
-    
+
     setIsBroadcasting(false);
     setIsProcessing(false);
+  };
+
+  // Join Socket.io room and build QR Code
+  useEffect(() => {
+    // Generate QR code asynchronously
+    QRCode.toDataURL(
+      listenerUrl,
+      {
+        width: 180,
+        margin: 1,
+        color: {
+          dark: "#121214",
+          light: "#ffffff",
+        },
+      },
+      (err, url) => {
+        if (!err) setQrCodeUrl(url);
+      }
+    );
+
+    // Initialize Socket Connection
+    const socket = io();
+    socketRef.current = socket;
+
+    socket.on("connect", () => {
+      setSocketConnected(true);
+      // Let the socket join this room authoritative state
+      socket.emit("create-channel", channelId);
+    });
+
+    socket.on("disconnect", () => {
+      setSocketConnected(false);
+    });
+
+    // Listen to real-time translations received
+    socket.on("translation-received", (data: TranslationPayload) => {
+      setTranscript((prev) => {
+        const next = [...prev, { text: data.original, ts: Date.now() }];
+        return next.slice(-15); // keep last 15 lines structure
+      });
+    });
+
+    // Server can end a session on its own (max duration reached, sustained
+    // silence, or this socket disconnecting elsewhere) — mirror that locally
+    // so the mic/recorder actually stop instead of continuing to run.
+    socket.on("broadcast-live-status", (status: { isLive: boolean }) => {
+      if (!status.isLive) stopMicrophone();
+    });
+
+    return () => {
+      // Stop the mic/recorder BEFORE disconnecting the socket so the
+      // stop-transmission emit actually reaches the server; previously the
+      // socket disconnected first and the emit was lost, leaking the session.
+      stopMicrophone();
+      socket.disconnect();
+    };
+  }, [channelId]);
+
+  // Keep transcript scrolled to bottom
+  useEffect(() => {
+    transcriptEndRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [transcript]);
+
+  // Handle Copy share link
+  const handleCopyLink = () => {
+    navigator.clipboard.writeText(listenerUrl);
+    setCopied(true);
+    setTimeout(() => setCopied(false), 2000);
   };
 
   const toggleBroadcasting = () => {
@@ -274,7 +297,7 @@ export default function BroadcasterView({ onBack }: BroadcasterViewProps) {
   };
 
   return (
-    <motion.div 
+    <motion.div
       initial={{ opacity: 0, y: 15 }}
       animate={{ opacity: 1, y: 0 }}
       exit={{ opacity: 0, y: -15 }}
@@ -282,7 +305,7 @@ export default function BroadcasterView({ onBack }: BroadcasterViewProps) {
     >
       {/* Header */}
       <header className="flex items-center justify-between pb-4 mb-6 border-b border-white/10">
-        <button 
+        <button
           onClick={onBack}
           className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-slate-400 hover:text-white transition cursor-pointer bg-white/5 border border-white/10 rounded-full px-4 py-2"
         >
@@ -303,7 +326,7 @@ export default function BroadcasterView({ onBack }: BroadcasterViewProps) {
           🎙️
         </div>
         <h1 className="text-2xl font-bold tracking-tight text-white flex items-center gap-2">
-          LiveWord 
+          LiveWord
           <span className="text-indigo-400 text-xs font-semibold uppercase tracking-widest px-2.5 py-0.5 border border-indigo-400/30 bg-indigo-500/10 rounded-full">
             Host
           </span>
@@ -312,7 +335,7 @@ export default function BroadcasterView({ onBack }: BroadcasterViewProps) {
 
       {/* Main Broadcast Dashboard Grid */}
       <div className="flex flex-col gap-5">
-        
+
         {/* QR Code & Share Card (Frosted Glass Card) */}
         <div className="glass-panel rounded-3xl p-6 sm:p-8 flex flex-col sm:flex-row gap-6 sm:gap-8 items-center shadow-2xl relative overflow-hidden">
           <div className="absolute top-0 right-0 p-4">
@@ -370,10 +393,10 @@ export default function BroadcasterView({ onBack }: BroadcasterViewProps) {
               <Activity size={12} className="animate-pulse text-emerald-400" />
               MICROPHONE STREAM ACTIVE - DIGITAL LEVEL WAVE
             </span>
-            <canvas 
-              ref={canvasRef} 
-              width={340} 
-              height={50} 
+            <canvas
+              ref={canvasRef}
+              width={340}
+              height={50}
               className="w-full bg-black/10 rounded-xl"
             />
           </div>
@@ -384,8 +407,8 @@ export default function BroadcasterView({ onBack }: BroadcasterViewProps) {
           <button
             onClick={toggleBroadcasting}
             className={`w-full py-4 rounded-2xl font-bold text-base cursor-pointer tracking-wider transition-all duration-300 flex items-center justify-center gap-2.5 shadow-xl ${
-              isBroadcasting 
-                ? "bg-red-500 hover:bg-red-600 text-white" 
+              isBroadcasting
+                ? "bg-red-500 hover:bg-red-600 text-white"
                 : "bg-emerald-500 hover:opacity-90 active:scale-95 text-black"
             }`}
           >
@@ -450,13 +473,13 @@ export default function BroadcasterView({ onBack }: BroadcasterViewProps) {
                     initial={{ opacity: 0, scale: 0.98 }}
                     animate={{ opacity: 1, scale: 1 }}
                     className={`p-3 rounded-xl border border-white/10 ${
-                      isLast 
-                        ? "bg-indigo-500/20 border-indigo-500/30 text-white font-medium" 
+                      isLast
+                        ? "bg-indigo-500/20 border-indigo-500/30 text-white font-medium"
                         : "bg-black/20 text-indigo-300/85"
                     }`}
                   >
-                    <span className="text-indigo-400 mr-2">[{new Date().toLocaleTimeString([], {hour: '2-digit', minute:'2-digit', second:'2-digit'})}]</span>
-                    {line}
+                    <span className="text-indigo-400 mr-2">[{new Date(line.ts).toLocaleTimeString([], {hour: '2-digit', minute:'2-digit', second:'2-digit'})}]</span>
+                    {line.text}
                   </motion.div>
                 );
               })

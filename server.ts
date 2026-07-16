@@ -85,9 +85,62 @@ interface SessionState {
   mimeType: string | null;
   usageSeconds: number;
   transmissionStartTime: number | null;
+  isLive: boolean;
+  broadcasterSocketId: string | null;
+  emptyTranscriptionStreak: number;
+  lastActivityAt: number;
+}
+
+function createSessionState(): SessionState {
+  return {
+    header: null,
+    phraseInterval: null,
+    phraseIndex: 0,
+    hasReceivedRealAudio: false,
+    mimeType: null,
+    usageSeconds: 0,
+    transmissionStartTime: null,
+    isLive: false,
+    broadcasterSocketId: null,
+    emptyTranscriptionStreak: 0,
+    lastActivityAt: Date.now()
+  };
 }
 
 const channelSessions = new Map<string, SessionState>();
+const MAX_BROADCAST_MINUTES = parseInt(process.env.MAX_BROADCAST_MINUTES || "120", 10);
+const MAX_EMPTY_TRANSCRIPTION_STREAK = 40; // ~2 minutes of dead air at ~3s/chunk
+
+// Stops a session's live broadcast state: clears the demo interval, folds
+// elapsed time into usageSeconds, and notifies the room. Used by explicit
+// stop-transmission, the max-duration cap, the idle-transcription cap, and
+// broadcaster disconnect.
+function stopSession(channelId: string, session: SessionState, reason: string) {
+  if (session.phraseInterval) {
+    clearInterval(session.phraseInterval);
+    session.phraseInterval = null;
+  }
+  if (session.transmissionStartTime) {
+    session.usageSeconds += (Date.now() - session.transmissionStartTime) / 1000;
+    session.transmissionStartTime = null;
+  }
+  session.isLive = false;
+  io.to(channelId).emit("broadcast-live-status", { isLive: false, reason });
+  console.log(`[Channel] Session ${channelId} stopped (${reason})`);
+}
+
+// Periodic sweep so stopped/abandoned sessions don't accumulate in memory
+// forever — channelSessions previously had no eviction path at all.
+setInterval(() => {
+  const cutoff = Date.now() - 10 * 60 * 1000; // 10 min idle
+  for (const [channelId, session] of channelSessions) {
+    if (!session.isLive && session.lastActivityAt < cutoff) {
+      if (session.phraseInterval) clearInterval(session.phraseInterval);
+      channelSessions.delete(channelId);
+      console.log(`[Sweep] Removed idle session ${channelId}`);
+    }
+  }
+}, 60_000);
 
 // Real-time Audio Transcription service
 async function transcribeAudio(audioBuffer: Buffer, mimeType: string): Promise<string> {
@@ -304,43 +357,33 @@ io.on("connection", (socket) => {
     if (typeof channelId !== "string" || channelId.length === 0 || channelId.length > 128) return;
     socket.join(channelId);
     console.log(`[Channel] Broadcaster joined room & created channel: ${channelId}`);
-    
+
     // Clean up existing session if any
     const existing = channelSessions.get(channelId);
     if (existing?.phraseInterval) {
       clearInterval(existing.phraseInterval);
     }
 
-    channelSessions.set(channelId, {
-      header: null,
-      phraseInterval: null,
-      phraseIndex: 0,
-      hasReceivedRealAudio: false,
-      mimeType: null,
-      usageSeconds: 0,
-      transmissionStartTime: null
-    });
+    const session = createSessionState();
+    session.broadcasterSocketId = socket.id;
+    channelSessions.set(channelId, session);
   });
 
   // Broadcaster starts audio stream transmission
   socket.on("start-transmission", (channelId: string) => {
     if (typeof channelId !== "string" || channelId.length === 0 || channelId.length > 128) return;
     console.log(`[Channel] Transmission STARTED in: ${channelId}`);
-    
-    const session = channelSessions.get(channelId) || {
-      header: null,
-      phraseInterval: null,
-      phraseIndex: 0,
-      hasReceivedRealAudio: false,
-      mimeType: null,
-      usageSeconds: 0,
-      transmissionStartTime: null
-    };
+
+    const session = channelSessions.get(channelId) || createSessionState();
 
     if (session.phraseInterval) {
       clearInterval(session.phraseInterval);
     }
 
+    session.isLive = true;
+    session.broadcasterSocketId = socket.id;
+    session.emptyTranscriptionStreak = 0;
+    session.lastActivityAt = Date.now();
     session.transmissionStartTime = Date.now();
 
     // Set up a fallback simulator interval to provide live test events immediately.
@@ -382,20 +425,9 @@ io.on("connection", (socket) => {
     console.log(`[Channel] Transmission STOPPED in: ${channelId}`);
     const session = channelSessions.get(channelId);
     if (session) {
-      if (session.phraseInterval) {
-        clearInterval(session.phraseInterval);
-        session.phraseInterval = null;
-      }
-      if (session.transmissionStartTime) {
-        const elapsed = (Date.now() - session.transmissionStartTime) / 1000;
-        session.usageSeconds += elapsed;
-        session.transmissionStartTime = null;
-      }
       session.header = null; // Reset header stream for new speech
-      channelSessions.set(channelId, session);
+      stopSession(channelId, session, "stopped");
     }
-    
-    io.to(channelId).emit("broadcast-live-status", { isLive: false });
   });
 
   // Listener joins a channel room
@@ -403,11 +435,10 @@ io.on("connection", (socket) => {
     if (typeof channelId !== "string" || channelId.length === 0 || channelId.length > 128) return;
     socket.join(channelId);
     console.log(`[Channel] Listener joined channel: ${channelId}`);
-    
+
     // Check if channel currently has active transmission running
     const session = channelSessions.get(channelId);
-    const isActive = !!(session?.phraseInterval || session?.hasReceivedRealAudio);
-    socket.emit("broadcast-live-status", { isLive: isActive });
+    socket.emit("broadcast-live-status", { isLive: !!session?.isLive });
   });
 
   // Raw audio chunks received (to transcribe and translate via Whisper/Gemini)
@@ -417,6 +448,20 @@ io.on("connection", (socket) => {
 
     const session = channelSessions.get(data.channelId);
     if (!session) return;
+
+    // Liveness gate: stopped/expired sessions must not reach the API. This is
+    // the load-bearing guard against a forgotten open mic burning credits —
+    // without it, chunks kept being transcribed even after stop-transmission.
+    if (!session.isLive) return;
+    session.lastActivityAt = Date.now();
+
+    // Hard cap on total broadcast duration, independent of client behavior.
+    const liveSeconds = session.usageSeconds +
+      (session.transmissionStartTime ? (Date.now() - session.transmissionStartTime) / 1000 : 0);
+    if (liveSeconds > MAX_BROADCAST_MINUTES * 60) {
+      stopSession(data.channelId, session, "max-duration");
+      return;
+    }
 
     // Convert raw chunk to safe Node Buffer (guarded — Buffer.from throws on
     // numbers, booleans, and other non-buffer-like values)
@@ -479,6 +524,7 @@ io.on("connection", (socket) => {
       console.log(`[Room ${data.channelId}] STT Text: "${transcription}"`);
 
       if (transcription && transcription.trim().length > 1) {
+        session.emptyTranscriptionStreak = 0;
         const payload = await translateText(transcription);
         if (payload) {
           io.to(data.channelId).emit("translation-received", {
@@ -502,6 +548,15 @@ io.on("connection", (socket) => {
           });
           console.log(`[Usage] Channel ${data.channelId}: ${session.usageSeconds}s used`);
         }
+      } else {
+        // Repeated silence/noise with no intelligible speech — auto-stop after
+        // a sustained streak so a forgotten mic in a quiet room doesn't keep
+        // burning transcription calls indefinitely. (The hard time cap above
+        // is the backstop for noisy rooms, where this streak never grows.)
+        session.emptyTranscriptionStreak += 1;
+        if (session.emptyTranscriptionStreak >= MAX_EMPTY_TRANSCRIPTION_STREAK) {
+          stopSession(data.channelId, session, "idle");
+        }
       }
     } catch (err) {
       console.error(`[Room ${data.channelId}] Error transcribing/translating current chunk:`, err);
@@ -510,6 +565,11 @@ io.on("connection", (socket) => {
 
   socket.on("disconnect", () => {
     console.log(`[Socket] Client disconnected: ${socket.id}`);
+    for (const [channelId, session] of channelSessions) {
+      if (session.broadcasterSocketId === socket.id && session.isLive) {
+        stopSession(channelId, session, "broadcaster-disconnected");
+      }
+    }
   });
 });
 
