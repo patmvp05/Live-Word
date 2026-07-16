@@ -11,7 +11,8 @@ import {
   Check,
   Activity,
   Clock,
-  ArrowLeft
+  ArrowLeft,
+  Info
 } from "lucide-react";
 import { TranslationPayload } from "../types";
 
@@ -422,6 +423,14 @@ export default function BroadcasterView({ onBack }: BroadcasterViewProps) {
             Host
           </span>
         </h1>
+      </div>
+
+      {/* Recording/logging disclosure — shown before broadcasting starts */}
+      <div className="flex items-start gap-2 mb-5 px-4 py-3 rounded-2xl bg-amber-500/10 border border-amber-500/20 text-amber-200/90 text-xs leading-relaxed">
+        <Info size={14} className="shrink-0 mt-0.5 text-amber-400" />
+        <span>
+          This broadcast is transcribed, translated, and logged (including the spoken transcript) to operate and improve the service. Please inform your listeners before sharing this channel.
+        </span>
       </div>
 
       {/* Main Broadcast Dashboard Grid */}

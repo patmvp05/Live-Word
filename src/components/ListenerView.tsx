@@ -1,17 +1,18 @@
 import React, { useEffect, useRef, useState } from "react";
 import { io, Socket } from "socket.io-client";
 import { motion, AnimatePresence } from "motion/react";
-import { 
-  Volume2, 
-  VolumeX, 
-  Eye, 
-  EyeOff, 
+import {
+  Volume2,
+  VolumeX,
+  Eye,
+  EyeOff,
   ArrowLeft,
-  Tv, 
-  User, 
-  Settings, 
+  Tv,
+  User,
+  Settings,
   CaseSensitive,
-  HelpCircle
+  HelpCircle,
+  Info
 } from "lucide-react";
 import { TranslationPayload, SUPPORTED_LANGUAGES, LanguageOption } from "../types";
 
@@ -314,6 +315,13 @@ export default function ListenerView({ channelId, onBack }: ListenerViewProps) {
                 <span className="bg-emerald-500/15 border border-emerald-500/35 px-3 py-1 rounded-full text-emerald-400 font-bold tracking-widest flex items-center gap-1.5">
                   <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
                   READY
+                </span>
+              </div>
+
+              <div className="w-full flex items-start gap-2 px-3 py-2.5 rounded-xl bg-amber-500/10 border border-amber-500/20 text-amber-200/90 text-[11px] leading-relaxed text-left">
+                <Info size={13} className="shrink-0 mt-0.5 text-amber-400" />
+                <span>
+                  This session's captions are transcribed, translated, and logged to operate and improve the service.
                 </span>
               </div>
 
