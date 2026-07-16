@@ -38,6 +38,9 @@ export default function ListenerView({ channelId, onBack }: ListenerViewProps) {
 
   const socketRef = useRef<Socket | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
+  // Tracks utterances queued/speaking so speakOutput can cap the backlog
+  // instead of cancelling on every call (which cut sentences off mid-word).
+  const pendingUtterancesRef = useRef(0);
 
   // Sync state with refs to prevent socket room reconnection on user selections
   const selectedLangRef = useRef(selectedLang);
@@ -205,29 +208,58 @@ export default function ListenerView({ channelId, onBack }: ListenerViewProps) {
     setAudioEnabled(true);
   };
 
-  const speakOutput = (text: string, locale: string, voiceToUse: SpeechSynthesisVoice | null) => {
-    try {
-      // Cancel any ongoing speaking to avoid delayed overlaps
-      window.speechSynthesis.cancel();
+  // Speaks a translation. By default utterances QUEUE (speechSynthesis does
+  // this natively) instead of cancelling the previous one — translations
+  // arrive every ~3-5s but a sentence can take longer to speak, so cancelling
+  // on every call meant listeners never heard a complete sentence. Once the
+  // backlog reaches the cap, drop it and speak only the newest text; pass
+  // interrupt=true for callers that want immediate feedback (e.g. voice
+  // preview) regardless of backlog.
+  const speakOutput = (
+    text: string,
+    locale: string,
+    voiceToUse: SpeechSynthesisVoice | null,
+    interrupt = false
+  ) => {
+    const reallySpeak = () => {
+      try {
+        const utterance = new SpeechSynthesisUtterance(text);
+        utterance.lang = locale;
 
-      const utterance = new SpeechSynthesisUtterance(text);
-      utterance.lang = locale;
-      
-      if (voiceToUse) {
-        utterance.voice = voiceToUse;
-        utterance.lang = voiceToUse.lang;
+        if (voiceToUse) {
+          utterance.voice = voiceToUse;
+          utterance.lang = voiceToUse.lang;
+        }
+
+        utterance.rate = 0.95; // Slightly slower for crisp comprehension
+
+        pendingUtterancesRef.current += 1;
+        utterance.onstart = () => setIsSpeechSpeaking(true);
+        utterance.onend = () => {
+          setIsSpeechSpeaking(false);
+          pendingUtterancesRef.current = Math.max(0, pendingUtterancesRef.current - 1);
+        };
+        utterance.onerror = () => {
+          setIsSpeechSpeaking(false);
+          pendingUtterancesRef.current = Math.max(0, pendingUtterancesRef.current - 1);
+        };
+
+        window.speechSynthesis.speak(utterance);
+      } catch (err) {
+        console.error("Text to speech play error:", err);
       }
-      
-      utterance.rate = 0.95; // Slightly slower for crisp comprehension
+    };
 
-      utterance.onstart = () => setIsSpeechSpeaking(true);
-      utterance.onend = () => setIsSpeechSpeaking(false);
-      utterance.onerror = () => setIsSpeechSpeaking(false);
-
-      window.speechSynthesis.speak(utterance);
-    } catch (err) {
-      console.error("Text to speech play error:", err);
+    const BACKLOG_CAP = 2;
+    if (interrupt || pendingUtterancesRef.current >= BACKLOG_CAP) {
+      window.speechSynthesis.cancel();
+      pendingUtterancesRef.current = 0;
+      // Some Chromium builds silently drop a speak() issued synchronously
+      // right after cancel() — defer to the next tick.
+      setTimeout(reallySpeak, 0);
+      return;
     }
+    reallySpeak();
   };
 
   // Convert font classes
@@ -272,7 +304,7 @@ export default function ListenerView({ channelId, onBack }: ListenerViewProps) {
                 <span className="text-slate-400">CHANNEL STATUS</span>
                 <span className="bg-emerald-500/15 border border-emerald-500/35 px-3 py-1 rounded-full text-emerald-400 font-bold tracking-widest flex items-center gap-1.5">
                   <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
-                  ACTIVE
+                  READY
                 </span>
               </div>
 
@@ -400,7 +432,7 @@ export default function ListenerView({ channelId, onBack }: ListenerViewProps) {
                     "ko-KR": "목소리 억양이 변경되었습니다.",
                     "zh-CN": "语音口音已修改。"
                   }[selectedLang.code] || "Voice accent changed.";
-                  speakOutput(previewText, selectedLang.code, voice);
+                  speakOutput(previewText, selectedLang.code, voice, true);
                 }
               }
             }}
