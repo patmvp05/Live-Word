@@ -1,6 +1,1 @@
-{
-  "name": "LiveWord",
-  "description": "Real-time speech-to-text translating and high-fidelity text-to-speech audio listening rooms.",
-  "requestFramePermissions": ["microphone"],
-  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
-}
+{"name":"LiveWord","description":"Real-time speech-to-text translating and high-fidelity text-to-speech audio listening rooms.","requestFramePermissions":["microphone"],"majorCapabilities":["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]}

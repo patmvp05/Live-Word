@@ -1,4 +1,4 @@
-import "dotenv/config";
+import 'dotenv/config';
 import express from "express";
 import http from "http";
 import { Server } from "socket.io";
@@ -77,9 +77,6 @@ interface SessionState {
   phraseInterval: NodeJS.Timeout | null;
   phraseIndex: number;
   hasReceivedRealAudio: boolean;
-  mimeType: string | null;
-  usageSeconds: number;
-  transmissionStartTime: number | null;
 }
 
 const channelSessions = new Map<string, SessionState>();
@@ -94,8 +91,7 @@ async function transcribeAudio(audioBuffer: Buffer, mimeType: string): Promise<s
     try {
       const b = new globalThis.Blob([audioBuffer], { type: mimeType });
       const formData = new globalThis.FormData();
-      const filename = mimeType === "audio/mp4" ? "audio.mp4" : "audio.webm";
-      formData.append("file", b, filename);
+      formData.append("file", b, "audio.webm");
       formData.append("model", "whisper-1");
       formData.append("language", "en");
 
@@ -121,56 +117,25 @@ async function transcribeAudio(audioBuffer: Buffer, mimeType: string): Promise<s
 
   // Backup / Default: Native Gemini API
   if (geminiKey) {
-    let cleanMimeType = "audio/webm";
-    if (mimeType) {
-      const baseMime = mimeType.split(";")[0].toLowerCase().trim();
-      if (baseMime.includes("audio/webm")) {
-        cleanMimeType = "audio/webm";
-      } else if (baseMime.includes("audio/mp4")) {
-        cleanMimeType = "audio/mp4";
-      } else if (baseMime.includes("audio/ogg") || baseMime.includes("audio/opus")) {
-        cleanMimeType = "audio/webm";
-        if (baseMime.includes("audio/ogg")) cleanMimeType = "audio/ogg";
-      } else if (baseMime.includes("audio/mp3") || baseMime.includes("audio/mpeg")) {
-        cleanMimeType = "audio/mp3";
-      } else if (baseMime.includes("audio/wav") || baseMime.includes("audio/x-wav")) {
-        cleanMimeType = "audio/wav";
-      } else if (baseMime.includes("/")) {
-        cleanMimeType = baseMime;
-      }
-    }
-
-    console.log(`[STT] Processing audio using native Gemini with cleaned MIME type: ${cleanMimeType}...`);
+    console.log("[STT] Processing audio using native Gemini 3.5 Flash...");
     try {
       const client = new GoogleGenAI({
         apiKey: geminiKey,
         httpOptions: { headers: { "User-Agent": "aistudio-build" } }
       });
 
-      const audioPart = {
-        inlineData: {
-          data: audioBuffer.toString("base64"),
-          mimeType: cleanMimeType
-        }
-      };
-
-      const textPart = {
-        text: "Transcribe verbatim the spoken words in English from this audio stream. Respond ONLY with the clean transcription, or absolutely nothing if there is no intelligible speech. Do not add any prefix, suffix, notes, or explanations."
-      };
-
-      let response;
-      try {
-        response = await client.models.generateContent({
-          model: "gemini-1.5-flash",
-          contents: { parts: [audioPart, textPart] }
-        });
-      } catch (innerErr) {
-        console.warn("[STT] gemini-1.5-flash call failed, trying gemini-3.5-flash fallback...", innerErr);
-        response = await client.models.generateContent({
-          model: "gemini-3.5-flash",
-          contents: { parts: [audioPart, textPart] }
-        });
-      }
+      const response = await client.models.generateContent({
+        model: "gemini-3.5-flash",
+        contents: [
+          {
+            inlineData: {
+              data: audioBuffer.toString("base64"),
+              mimeType: mimeType
+            }
+          },
+          "Transcribe verbatim the spoken words in English from this audio stream. Respond ONLY with the clean transcription, or absolutely nothing if there is no intelligible speech. Do not add any prefix, suffix, notes, or explanations."
+        ]
+      });
 
       return response.text?.trim() || "";
     } catch (err) {
@@ -216,7 +181,7 @@ Provide the output strictly in a JSON object with this exact key/structure:
 Output only valid stringified JSON. No Markdown block decoration.`;
 
   if (openAIKey) {
-    console.log("[Translation] Translating using OpenAI GPT-3.5...");
+    console.log("[Translation] Translating using OpenAI GPT-4o-mini...");
     try {
       const res = await fetch("https://api.openai.com/v1/chat/completions", {
         method: "POST",
@@ -249,34 +214,21 @@ Output only valid stringified JSON. No Markdown block decoration.`;
 
   // Backup / Default: Native Gemini API
   if (geminiKey) {
-    console.log("[Translation] Translating using native Gemini 1.5 Flash...");
+    console.log("[Translation] Translating using native Gemini 3.5 Flash...");
     try {
       const client = new GoogleGenAI({
         apiKey: geminiKey,
         httpOptions: { headers: { "User-Agent": "aistudio-build" } }
       });
 
-      let response;
-      try {
-        response = await client.models.generateContent({
-          model: "gemini-1.5-flash",
-          contents: text,
-          config: {
-            systemInstruction: systemInstruction,
-            responseMimeType: "application/json"
-          }
-        });
-      } catch (innerErr) {
-        console.warn("[Translation] gemini-1.5-flash translation failed, trying gemini-3.5-flash fallback...", innerErr);
-        response = await client.models.generateContent({
-          model: "gemini-3.5-flash",
-          contents: text,
-          config: {
-            systemInstruction: systemInstruction,
-            responseMimeType: "application/json"
-          }
-        });
-      }
+      const response = await client.models.generateContent({
+        model: "gemini-3.5-flash",
+        contents: text,
+        config: {
+          systemInstruction: systemInstruction,
+          responseMimeType: "application/json"
+        }
+      });
 
       if (response.text) {
         return JSON.parse(response.text.trim()) as TranslationPayload;
@@ -309,10 +261,7 @@ io.on("connection", (socket) => {
       header: null,
       phraseInterval: null,
       phraseIndex: 0,
-      hasReceivedRealAudio: false,
-      mimeType: null,
-      usageSeconds: 0,
-      transmissionStartTime: null
+      hasReceivedRealAudio: false
     });
   });
 
@@ -324,17 +273,12 @@ io.on("connection", (socket) => {
       header: null,
       phraseInterval: null,
       phraseIndex: 0,
-      hasReceivedRealAudio: false,
-      mimeType: null,
-      usageSeconds: 0,
-      transmissionStartTime: null
+      hasReceivedRealAudio: false
     };
 
     if (session.phraseInterval) {
       clearInterval(session.phraseInterval);
     }
-
-    session.transmissionStartTime = Date.now();
 
     // Set up a fallback simulator interval to provide live test events immediately.
     // This turns off instantly when they speak into their microphone!
@@ -351,17 +295,6 @@ io.on("connection", (socket) => {
 
         console.log(`[Room ${channelId}] Dispatched fallback translation ${index}: "${payload.original.substring(0, 30)}..."`);
         session.phraseIndex = (index + 1) % INSIGHTFUL_PHRASES.length;
-
-        // Usage tracking update
-        if (session.transmissionStartTime) {
-          const now = Date.now();
-          const elapsed = (now - session.transmissionStartTime) / 1000;
-          session.usageSeconds += elapsed;
-          session.transmissionStartTime = now;
-        }
-        const totalMinutes = Math.ceil(session.usageSeconds / 60);
-        io.to(channelId).emit("usage-update", { channelId, totalMinutes });
-        console.log(`[Usage] Channel ${channelId}: ${session.usageSeconds}s used`);
       }, 4500);
     }
 
@@ -377,11 +310,6 @@ io.on("connection", (socket) => {
       if (session.phraseInterval) {
         clearInterval(session.phraseInterval);
         session.phraseInterval = null;
-      }
-      if (session.transmissionStartTime) {
-        const elapsed = (Date.now() - session.transmissionStartTime) / 1000;
-        session.usageSeconds += elapsed;
-        session.transmissionStartTime = null;
       }
       session.header = null; // Reset header stream for new speech
       channelSessions.set(channelId, session);
@@ -402,7 +330,7 @@ io.on("connection", (socket) => {
   });
 
   // Raw audio chunks received (to transcribe and translate via Whisper/Gemini)
-  socket.on("audio-chunk", async (data: { channelId: string; chunk: any; mimeType?: string }) => {
+  socket.on("audio-chunk", async (data: { channelId: string; chunk: any }) => {
     const session = channelSessions.get(data.channelId);
     if (!session) return;
 
@@ -431,20 +359,18 @@ io.on("connection", (socket) => {
     }
 
     // Save initial chunk containing container formats & headers
-    let isFirstChunk = false;
     if (!session.header) {
       session.header = currentChunk;
-      session.mimeType = data.mimeType || null;
       channelSessions.set(data.channelId, session);
       console.log(`[Room ${data.channelId}] Registered container EBML headers (${currentChunk.length} bytes)`);
-      isFirstChunk = true;
+      return; 
     }
 
     // Prepend container headers so chunk is standalone decodable by transcription model
-    const playableBuffer = isFirstChunk ? currentChunk : Buffer.concat([session.header, currentChunk]);
+    const playableBuffer = Buffer.concat([session.header, currentChunk]);
 
     try {
-      const transcription = await transcribeAudio(playableBuffer, session.mimeType || "audio/webm");
+      const transcription = await transcribeAudio(playableBuffer, "audio/webm");
       console.log(`[Room ${data.channelId}] STT Text: "${transcription}"`);
 
       if (transcription && transcription.trim().length > 1) {
@@ -456,20 +382,6 @@ io.on("connection", (socket) => {
             channelId: data.channelId
           });
           console.log(`[Room ${data.channelId}] Dispatched live translated audio payload!`);
-
-          // Usage tracking update
-          if (session.transmissionStartTime) {
-            const now = Date.now();
-            const elapsed = (now - session.transmissionStartTime) / 1000;
-            session.usageSeconds += elapsed;
-            session.transmissionStartTime = now;
-          }
-          const totalMinutes = Math.ceil(session.usageSeconds / 60);
-          io.to(data.channelId).emit("usage-update", { 
-            channelId: data.channelId, 
-            totalMinutes 
-          });
-          console.log(`[Usage] Channel ${data.channelId}: ${session.usageSeconds}s used`);
         }
       }
     } catch (err) {

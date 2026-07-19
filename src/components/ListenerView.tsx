@@ -133,7 +133,7 @@ export default function ListenerView({ channelId, onBack }: ListenerViewProps) {
     socket.on("translation-received", (data: TranslationPayload) => {
       setMessages((prev) => {
         const next = [...prev, data];
-        return next.slice(-15);
+        return next.slice(-8);
       });
 
       // Play audio speaking natively using precise state Ref states
@@ -420,27 +420,50 @@ export default function ListenerView({ channelId, onBack }: ListenerViewProps) {
             <div className="flex flex-col gap-4">
               {messages.map((msg, index) => {
                 const isLast = index === messages.length - 1;
-                const activeTranslation = msg.translations[selectedLang.code] || msg.original;
+                const originalText = msg.original;
+                const translatedText = msg.translations ? msg.translations[selectedLang.code] : null;
+                const isEnglishSelected = selectedLang.code === "en-US";
+
                 return (
                   <motion.div
                     key={index}
                     initial={{ opacity: 0, y: 10 }}
                     animate={{ opacity: 1, y: 0 }}
-                    className="flex flex-col gap-1.5"
+                    className={`p-4 rounded-2xl flex flex-col gap-2.5 ${
+                      isLast 
+                        ? "bg-indigo-600 border border-white/20 shadow-lg" 
+                        : "bg-indigo-500/10 border border-white/5"
+                    }`}
                   >
-                    {showOriginal && (
-                      <div className="flex flex-col gap-0.5 opacity-40 select-all hover:opacity-75 transition pl-1">
-                        <span className="text-[9px] font-bold text-slate-400 uppercase tracking-widest">ORIGINAL (EN)</span>
-                        <p className="text-xs text-slate-300">{msg.original}</p>
+                    {/* English Original (only show if not English-to-English translation and showOriginal is enabled) */}
+                    {!isEnglishSelected && showOriginal && (
+                      <div className="flex flex-col gap-0.5 opacity-60">
+                        <span className="text-[9px] font-bold text-indigo-300 uppercase tracking-widest">Original (EN)</span>
+                        <p className="text-sm text-slate-200 font-normal leading-normal italic">{originalText}</p>
                       </div>
                     )}
-                    <div className={`p-4 ${
-                      isLast 
-                        ? "bg-indigo-600 border border-white/20 rounded-2xl shadow-lg" 
-                        : "bg-indigo-500/10 border-l-4 border-indigo-500 rounded-r-xl rounded-l-sm"
-                    }`}>
-                      <p className={`leading-snug font-medium text-white select-all selection:bg-indigo-300/50 ${getFontSizeClass()}`}>
-                        {activeTranslation}
+
+                    {/* Divider line if both are shown */}
+                    {!isEnglishSelected && showOriginal && (
+                      <div className="h-[1px] w-full bg-white/10" />
+                    )}
+
+                    {/* Translation Section */}
+                    <div className="flex flex-col gap-0.5">
+                      {!isEnglishSelected && (
+                        <span className={`text-[9px] font-bold uppercase tracking-widest ${isLast ? "text-white/70" : "text-slate-400"}`}>
+                          {selectedLang.name} Translation
+                        </span>
+                      )}
+                      <p className={`leading-snug font-bold text-white select-all selection:bg-indigo-300/50 ${getFontSizeClass()}`}>
+                        {isEnglishSelected 
+                          ? originalText 
+                          : (translatedText || (
+                            <span className="text-slate-400 italic font-medium animate-pulse text-sm">
+                              Translating...
+                            </span>
+                          ))
+                        }
                       </p>
                     </div>
                   </motion.div>
